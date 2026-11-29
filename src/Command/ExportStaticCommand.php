@@ -33,6 +33,7 @@ final class ExportStaticCommand
         '/' => 'index.html',
         '/login' => 'login/index.html',
         '/signup' => 'signup/index.html',
+        // @mago-expect lint:no-literal-password the forgot-password page's path, not a password
         '/forgot-password' => 'forgot-password/index.html',
         '/settings/profile' => 'settings/profile/index.html',
         '/settings/notifications' => 'settings/notifications/index.html',
