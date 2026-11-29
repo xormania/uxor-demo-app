@@ -8,7 +8,13 @@
  *   diagnostics (the source imported packages/uxor/resources/browser/diagnostics.mjs from its checkout);
  * - the placeholder for blocked images is ./placeholder.png (the source's tests/e2e/examples/placeholder.png);
  * - the guard fixture no longer starts the monthly job's JS coverage (coverage.ts, not copied);
- * - `test` is the guarded test: the source's file-chooser and harsh-conditions fixtures serve no ported test.
+ * - `test` is the guarded test: the source's file-chooser and harsh-conditions fixtures serve no ported test;
+ * - the guard is stricter than the source's in one place: the app's exact origin (APP_URL's scheme, host and port) is
+ *   the only address a test may reach. A request to any other origin, another port of this machine included, fails
+ *   the test at once, a redirect's later hops among them, which page.route() never sees; and no test runs unless
+ *   APP_URL names its port. The source's demo is the only server its tests meet, while this app's tests run on
+ *   machines with other apps on other ports: once a port of this app answered with a redirect to another app on the
+ *   same machine, and a whole run followed it there.
  * Not copied: the release checks' network, dropzone, dialog, clock, Stimulus, event and listener helpers.
  */
 import { fileURLToPath } from 'node:url';
@@ -111,7 +117,7 @@ export function collectAutocompleteAssetRequests(page: Page): string[] {
  * back). The guard sees the demo's requests through the page's events, never through this route.
  */
 export function leavingTheDemo(baseURL: string | undefined): RegExp {
-    const local = `${baseURL}/`.replace(/[\\^$.*+?()[\]{}|/]/g, (character) => `\\${character}`);
+    const local = `${new URL(baseURL ?? '').origin}/`.replace(/[\\^$.*+?()[\]{}|/]/g, (character) => `\\${character}`);
     return new RegExp(`^(?!${local}|blob:|data:)`);
 }
 
@@ -129,7 +135,14 @@ export function leavingTheDemo(baseURL: string | undefined): RegExp {
  * header naming `frame`. For a closed EventSource, `accept: 'text/event-stream'` matches the stream's Accept header.
  * Any other failed request, or one more than `count`, still fails the test.
  */
-export async function guardPage(page: Page, baseURL: string | undefined) {
+/** The guard's answer to a request leaving the app: the running test fails at once, with the address. */
+const failAtOnce = (message: string) => void expect.soft(message, message).toBe('');
+
+export async function guardPage(
+    page: Page,
+    baseURL: string | undefined,
+    onLeave: (message: string) => void = failAtOnce,
+) {
     const errors: CollectedError[] = [];
     const allowed: { url: RegExp | 'document'; status: number }[] = [];
     const cancellable: CancelledRequest[] = [];
@@ -154,10 +167,31 @@ export async function guardPage(page: Page, baseURL: string | undefined) {
             prefetch.cancelled = cancelled;
         }
     };
-    const isLocal = (url: string) => url.startsWith(`${baseURL}/`);
+    if (!baseURL) {
+        throw new Error("the page guard needs the app's address: set APP_URL");
+    }
+    // the app's exact origin, from APP_URL: the only address a test may reach
+    const origin = new URL(baseURL).origin;
+    const isLocal = (url: string) => URL.canParse(url) && new URL(url).origin === origin;
     const cspViolations = await recordCspViolations(page);
 
     await page.route(leavingTheDemo(baseURL), (route) => ('image' === route.request().resourceType() ? route.fulfill({ path: PLACEHOLDER_IMAGE }) : route.abort()));
+    // Any request to another origin fails the test at once, the later hops of a redirect included: the route above sees
+    // only a request's first URL. onLeave fails the running test with the address, the page is closed so that it goes
+    // no further, and check() reports the address again.
+    let left = false;
+    page.on('request', (request) => {
+        const url = request.url();
+        if (left || !/^(https?|wss?):/.test(url) || isLocal(url)) {
+            return;
+        }
+        left = true;
+        const from = request.redirectedFrom();
+        const message = `left the app for ${url}${from ? `, redirected from ${from.url()}` : ''}`;
+        errors.push({ message });
+        onLeave(message);
+        void page.close({ reason: message }).catch(() => undefined);
+    });
 
     // a local image the browser cancelled, held until check(): excused only if the same URL is requested again from the
     // same frame, by the same document (no navigation request of that frame between the two requests), after the
@@ -218,7 +252,7 @@ export async function guardPage(page: Page, baseURL: string | undefined) {
         if (webkit && pendingDocument && FETCH_CANCELLED_BY_UNLOAD.some((pattern) => pattern.test(error.message))) {
             return;
         }
-        if ('firefox' === engine && PREFETCH_CANCELLED_BY_UNLOAD === error.message && fromTurboPrefetch(error.stack ?? '', baseURL)) {
+        if ('firefox' === engine && PREFETCH_CANCELLED_BY_UNLOAD === error.message && fromTurboPrefetch(error.stack ?? '', origin)) {
             // the request this rejection ends: none still running, the last to end, cancelled on this document
             const previousCommit = commits.at(-1) ?? 0;
             const requests = [...prefetches.values()];
@@ -308,7 +342,20 @@ export const guardedTest = base.extend<{
     allowCancelledRequest: (allowance: CancelledRequest) => void;
     /** Status expected specifically from a main-frame document, such as the rendered 404 page. */
     documentStatus: number | undefined;
-}>({
+}, { appAddress: string }>({
+    // before any test of a worker: APP_URL must name its port, so that no default port reaches another server
+    appAddress: [
+        async ({}, use) => {
+            const address = process.env.APP_URL ?? '';
+            if (!/^https?:\/\/[^/?#@]+:\d+(?:[/?#]|$)/.test(address)) {
+                throw new Error(
+                    `APP_URL must be the app's address with its port, such as http://localhost:8080, not "${address}"`,
+                );
+            }
+            await use(new URL(address).origin);
+        },
+        { scope: 'worker', auto: true },
+    ],
     documentStatus: [undefined, { option: true }],
     pageGuard: [
         async ({ page, baseURL, documentStatus }, use) => {

@@ -3,8 +3,11 @@
  * ./fixtures, kept whole from the source; every test runs it. Here it runs on a page of its own, so its verdict can be
  * read: the page's stylesheet is planted at a URL that answers 404, and the guard must report it, while the same page
  * with every asset in place passes. errorsOf() is the source's, from xormania/uxor
- * tests/e2e/smoke.spec.ts ("the page guard") at tag 0.3.5 (fee660e9f9ef67b88a30fb850c8f6fd344d9b6b0).
+ * tests/e2e/smoke.spec.ts ("the page guard") at tag 0.3.5 (fee660e9f9ef67b88a30fb850c8f6fd344d9b6b0). The third case
+ * is the app's own: a redirect from the app to another server of this machine fails the guard at once.
  */
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { test, expect, guardPage } from './fixtures';
 
 const errorsOf = (guard: Awaited<ReturnType<typeof guardPage>>) => {
@@ -38,4 +41,41 @@ test('the same page with every asset in place passes the page guard', async ({ c
     await expect.poll(() => styles, { message: 'the stylesheet answered once, with 200' }).toEqual([200]);
     expect(errorsOf(guard)).toBe('');
     await page.close();
+});
+
+test('a redirect to another server of this machine fails the page guard at once', async ({ context, baseURL }) => {
+    // another server of this machine, on a port of its own, that records whatever reaches it
+    const reached: string[] = [];
+    const elsewhere = createServer((request, response) => {
+        reached.push(request.url ?? '');
+        response.end('another server');
+    });
+    await new Promise<void>((resolve) => elsewhere.listen(0, '127.0.0.1', () => resolve()));
+    const address = `http://127.0.0.1:${(elsewhere.address() as AddressInfo).port}/landed`;
+    try {
+        const page = await context.newPage();
+        // the guard's answer is recorded here instead of failing this test, so that its verdict can be read
+        const answers: string[] = [];
+        const guard = await guardPage(page, baseURL, (message) => answers.push(message));
+        // the app answers with a redirect there, as a port of it once did to another app of the same machine
+        await page.route(`${baseURL}/redirect-probe`, (route) =>
+            route.fulfill({ status: 308, headers: { location: address } }),
+        );
+        const navigation = await page.goto('/redirect-probe').then(
+            () => 'the page loaded',
+            () => 'the navigation stopped',
+        );
+        test.info().annotations.push({
+            type: 'requests that reached the other server',
+            description: String(reached.length),
+        });
+        const left = `left the app for ${address}, redirected from ${baseURL}/redirect-probe`;
+        expect(answers, 'the guard fails the test at once, naming the address').toEqual([left]);
+        expect(navigation, 'and stops the page there').toBe('the navigation stopped');
+        expect(page.isClosed()).toBe(true);
+        expect(errorsOf(guard)).toContain(left);
+    } finally {
+        elsewhere.closeAllConnections();
+        await new Promise((resolve) => elsewhere.close(resolve));
+    }
 });
