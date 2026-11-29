@@ -100,6 +100,20 @@ in the environment:
 - an `APP_SECRET` of at least 32 characters, which is none of the committed development or test values and none of
   the usual placeholders.
 
+`bin/check-no-dev` checks that the app boots and renders in production without its development packages. In a
+temporary clone of `HEAD` it does four things:
+- installs with `composer install --no-dev`;
+- checks that no package of `require-dev` is installed;
+- builds the stylesheet and the assets as production does;
+- requests every route that takes GET. Each must answer 200, or 404 for the not-found page, with its stylesheets
+  and scripts.
+
+CI runs it in every run, as *Production boot check*. To run it by hand, in the runtime:
+
+```sh
+docker compose run --rm --no-deps --entrypoint php php bin/check-no-dev
+```
+
 ### Icons
 
 Every icon the pages render is a committed SVG under `assets/icons/`. Iconify is not asked at run time
@@ -229,10 +243,11 @@ tolerance. Those are UXor 0.3.5's own screenshots, unchanged; their SHA-256 dige
 never writes a screenshot. Screenshots are taken with reduced motion. That is also when the navbar's avatar shows the
 still mascot (`mascot-still.png`) instead of the moving one, as it does for any visitor who asks for less motion.
 
-CI (`.github/workflows/ci.yml`) runs on every push and pull request, in three jobs:
-- the install check, with the package's Mago checks;
-- PHPUnit, in the started app;
-- the browser tests in Chromium, against the app on plain HTTP at 8080, with no retries.
+CI (`.github/workflows/ci.yml`) runs on every push and pull request, and when started by hand, in four jobs:
+- *Install check*: `bin/check-install`, with the package's Mago checks;
+- *Production boot check*: `bin/check-no-dev`, after its own self-test;
+- *PHPUnit*, in the started app;
+- *Browser tests (Chromium)*, against the app on plain HTTP at 8080, with no retries.
 
 Every job, and every step that waits, has a time limit.
 
