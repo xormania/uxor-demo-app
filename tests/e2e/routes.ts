@@ -10,6 +10,9 @@ export const demoPages = {
     login: '/login',
     signup: '/signup',
     'forgot-password': '/forgot-password',
+    'settings-profile': '/settings/profile',
+    'settings-notifications': '/settings/notifications',
+    'settings-billing': '/settings/billing',
     'not-found': '/not-found',
     blank: '/blank',
 };
