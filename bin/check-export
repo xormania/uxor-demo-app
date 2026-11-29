@@ -9,10 +9,10 @@ declare(strict_types=1);
  * - files: the nine pages are there, and so is the compiled assets' manifest. A missing index or not-found page fails
  *   by name, since the static host serves those two at the site's root and for every unknown address.
  * - links: every address an exported page names in an `a` or `link` href, a `script` or `img` src, a `form` action or
- *   its import map's imports points under the base path to a file the export holds (a directory address to its
- *   index.html). An address on another site is left alone; one on this site outside the base path fails, as it would
- *   on GitHub Pages. Not read: `srcset`, `url()` inside the stylesheets and an import map's scopes, none of which the
- *   app uses.
+ *   its import map's imports, and every stylesheet an inline (`data:`) module of its import map links, points under
+ *   the base path to a file the export holds (a directory address to its index.html). An address on another site is
+ *   left alone; one on this site outside the base path fails, as it would on GitHub Pages. Not read: `srcset`, `url()`
+ *   inside the stylesheets and an import map's scopes, none of which the app uses.
  *
  *     php bin/check-export --base-path=/uxor-demo-app <dir>
  *     php bin/check-export --self-test
@@ -68,12 +68,26 @@ function addresses(string $html): array
         $map = json_decode((string) $script->textContent, true);
         foreach (is_array($map) ? (array) ($map['imports'] ?? []) : [] as $url) {
             if (is_string($url)) {
-                $found[] = $url;
+                // an inline module: AssetMapper writes one for the CSS file a script imports, which links that file
+                $found = [...$found, $url, ...inlineStylesheets($url)];
             }
         }
     }
 
     return $found;
+}
+
+/** @return list<string> the stylesheets an inline (data:) module links, as AssetMapper writes them; none for another address */
+function inlineStylesheets(string $address): array
+{
+    if (!str_starts_with(strtolower($address), 'data:')) {
+        return [];
+    }
+    [$header, $payload] = explode(',', $address, 2) + [1 => ''];
+    $code = str_contains(strtolower($header), ';base64') ? (string) base64_decode($payload, true) : rawurldecode($payload);
+    preg_match_all('/\bhref\s*:\s*(["\'`])(.*?)\1/s', $code, $matches);
+
+    return array_values(array_unique($matches[2]));
 }
 
 /**
@@ -253,6 +267,13 @@ function selfTest(): int
         $expect('a link to a page the export lacks', linkProblems($broken, $base), ['broken blank/index.html']);
         $outside = $build('outside', [], ['signup/index.html' => $page('<a href="/login/">x</a>')]);
         $expect('a link outside the base path', linkProblems($outside, $base), ['outside signup/index.html']);
+        // an inline module, as the production dashboard's import map writes it: a backtick precedes the address it links
+        $inline = static fn (string $module): string => '<!DOCTYPE html><html><head><link rel="stylesheet" href="/uxor-demo-app/assets/styles/app-1.css">'
+            .'<script type="importmap">'.json_encode(['imports' => ['app' => '/uxor-demo-app/assets/app-1.js', '/uxor-demo-app/assets/styles/app.css' => 'data:application/javascript,', 'flowbite/dist/flowbite.min.css' => $module]], JSON_UNESCAPED_SLASHES).'</script></head><body></body></html>';
+        $flowbite = ['assets/vendor/flowbite/dist/flowbite.min-iwOjxH8.css' => 'a{}'];
+        $expect('a stylesheet an inline module links, outside the base path', linkProblems($build('inline-outside', [], ['blank/index.html' => $inline('data:application/javascript,document.head.appendChild(Object.assign(document.createElement(`link`),{rel:`stylesheet`,href:`/assets/vendor/flowbite/dist/flowbite.min-iwOjxH8.css`}))'), ...$flowbite]), $base), ['outside blank/index.html']);
+        $expect('a stylesheet an inline module links, under the base path', linkProblems($build('inline-under', [], ['blank/index.html' => $inline('data:application/javascript,document.head.appendChild(Object.assign(document.createElement(`link`),{rel:`stylesheet`,href:`/uxor-demo-app/assets/vendor/flowbite/dist/flowbite.min-iwOjxH8.css`}))'), ...$flowbite]), $base), []);
+        $expect('a stylesheet an inline module links, missing from the export', linkProblems($build('inline-missing', [], ['blank/index.html' => $inline('data:application/javascript,document.head.appendChild(Object.assign(document.createElement(`link`),{rel:`stylesheet`,href:`/uxor-demo-app/assets/vendor/flowbite/dist/flowbite.min-absent.css`}))'), ...$flowbite]), $base), ['broken blank/index.html']);
         $asset = $build('asset', ['assets/styles/app-1.css']);
         $expect('a stylesheet the export lacks', linkProblems($asset, $base), array_map(static fn (string $p): string => 'broken '.$p, (static function () { $p = PAGES; sort($p); return $p; })()));
         $import = $build('import', ['assets/app-1.js']);
