@@ -62,7 +62,10 @@ ENV FRANKENPHP_WORKER_CONFIG=watch
 RUN <<-EOF
 	mv "$PHP_INI_DIR/php.ini-development" "$PHP_INI_DIR/php.ini"
 	install-php-extensions xdebug
+	# the checkout belongs to the host's user and the container runs as root; a local clone of it (bin/check-install)
+	# runs git-upload-pack in /app/.git, which checks that directory itself
 	git config --system --add safe.directory /app
+	git config --system --add safe.directory /app/.git
 EOF
 
 COPY --link frankenphp/conf.d/20-app.dev.ini $PHP_INI_DIR/app.conf.d/

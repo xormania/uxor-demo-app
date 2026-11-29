@@ -1,0 +1,7 @@
+version = "1.60.2"
+php-version = "8.4"
+extends = ".uxor/mago/config.toml"
+
+[source]
+paths = ["src"]
+includes = ["vendor"]
