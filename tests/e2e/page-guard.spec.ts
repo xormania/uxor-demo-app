@@ -1,8 +1,8 @@
 /*
- * The page guard's own check (A-TST3; T6 of the work order's test-first map): a deliberately broken asset URL fails a
- * test. The guard is guardPage() in ./fixtures, kept whole from the source; every test runs it. Here it runs on a page
- * of its own, so its verdict can be read: the page's stylesheet is planted at a URL that answers 404, and the guard
- * must report it, while the same page with every asset in place passes. errorsOf() is the source's, from xormania/uxor
+ * The page guard's own check (A-TST3): a deliberately broken asset URL fails a test. The guard is guardPage() in
+ * ./fixtures, kept whole from the source; every test runs it. Here it runs on a page of its own, so its verdict can be
+ * read: the page's stylesheet is planted at a URL that answers 404, and the guard must report it, while the same page
+ * with every asset in place passes. errorsOf() is the source's, from xormania/uxor
  * tests/e2e/smoke.spec.ts ("the page guard") at tag 0.3.5 (fee660e9f9ef67b88a30fb850c8f6fd344d9b6b0).
  */
 import { test, expect, guardPage } from './fixtures';

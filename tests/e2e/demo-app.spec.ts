@@ -6,18 +6,21 @@
  * - the two Showcase checks (source lines 187 and 209) assert where the link goes, the matching page of UXor's public
  *   site, instead of following it: the page guard blocks every request that leaves the app (A-TST3);
  * - the favicon check (source line 485) covers the app's pages: the source also fetched a recipe preview of UXor's test
- *   host, which the app does not have (not ported, team/APP-TESTS.md).
+ *   host, which the app does not have (not ported).
  */
 import type { Page } from '@playwright/test';
 import { test, expect, expectA11y, collectAutocompleteAssetRequests, controllersConnected, turboVisitDone, markDocument, type CancelledRequest } from './fixtures';
 import { observeTurbo, turboOperation } from './transitions';
 import { demoRoutePaths, showcase } from './routes';
 
-/**
- * Call before the step that opens a signed-in page; returns a wait for that page's avatar, a 190 KB GIF in the
- * stylesheet, to have arrived. Leaving the page before then cancels it, which the page guard reports: WebKit cancels it
- * before the next document is requested, and only that next document asks for it again.
- */
+test('the not-found block answers 404 and passes axe', async ({ page, allowHttpError }) => {
+    allowHttpError(/\/not-found$/, 404);
+    const response = await page.goto('/not-found');
+    expect(response?.status()).toBe(404);
+    await expect(page.getByRole('heading', { level: 1, name: 'Page not found' })).toBeVisible();
+    await expectA11y(page, { impact: 'serious' });
+});
+
 // Every application route also fits the narrowest phone.
 test.describe('at 320px', () => {
     test.use({ viewport: { width: 320, height: 640 } });
