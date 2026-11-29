@@ -65,15 +65,19 @@ test('a redirect to another server of this machine fails the page guard at once'
             () => 'the page loaded',
             () => 'the navigation stopped',
         );
-        test.info().annotations.push({
-            type: 'requests that reached the other server',
-            description: String(reached.length),
-        });
         const left = `left the app for ${address}, redirected from ${baseURL}/redirect-probe`;
         expect(answers, 'the guard fails the test at once, naming the address').toEqual([left]);
         expect(navigation, 'and stops the page there').toBe('the navigation stopped');
         expect(page.isClosed()).toBe(true);
         expect(errorsOf(guard)).toContain(left);
+        // and the browser cannot reach that server at all, not even from a page without the guard: its network is the
+        // app's host and port alone (playwright.config.ts)
+        const unguarded = await context.newPage();
+        const direct = await unguarded.goto(address).then(() => 'reached', () => 'refused');
+        expect({ direct, reached }, 'requests that reached the other server').toEqual({
+            direct: 'refused',
+            reached: [],
+        });
     } finally {
         elsewhere.closeAllConnections();
         await new Promise((resolve) => elsewhere.close(resolve));
