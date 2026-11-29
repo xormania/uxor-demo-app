@@ -92,3 +92,17 @@ test("Turbo's progress bar gets its style and the brand color", { tag: '@demo-ap
     expect(bar.height).toBe('3px');
     expect(bar.color).toBe(bar.brand);
 });
+
+test('the Progress bars keep their width', { tag: '@demo-app' }, async ({ page }) => {
+    await page.goto('/');
+    const bars = await page.locator('[role="meter"], [role="progressbar"]').evaluateAll((tracks) =>
+        tracks.map((track) => ({
+            value: Number(track.getAttribute('aria-valuenow')),
+            width: (100 * track.firstElementChild!.getBoundingClientRect().width) / track.getBoundingClientRect().width,
+        })),
+    );
+    expect(bars.length).toBeGreaterThan(0);
+    for (const { value, width } of bars) {
+        expect(width).toBeCloseTo(value, 0);
+    }
+});

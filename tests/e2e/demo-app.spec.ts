@@ -16,6 +16,48 @@ import { test, expect, expectA11y, collectAutocompleteAssetRequests, controllers
 import { observeTurbo, turboOperation } from './transitions';
 import { demoRoutePaths, showcase } from './routes';
 
+/**
+ * Call before the step that opens a signed-in page; returns a wait for that page's avatar, a 190 KB GIF in the
+ * stylesheet, to have arrived. Leaving the page before then cancels it, which the page guard reports: WebKit cancels it
+ * before the next document is requested, and only that next document asks for it again.
+ */
+function avatarArrival(page: Page): () => Promise<void> {
+    const avatar = page.waitForResponse((response) => /\/assets\/images\/xor\/mascot-[^/]+\.gif$/.test(response.url()));
+    return async () => {
+        await (await avatar).finished();
+    };
+}
+
+test('the login block signs in through form_login and shows the authentication error', async ({ page }) => {
+    expect((await page.goto('/login'))?.status(), 'the page answers').toBe(200);
+    await page.getByRole('textbox', { name: 'Email' }).fill('demo@example.com');
+    await page.getByLabel('Password').fill('wrong');
+    await page.getByRole('button', { name: 'Sign in' }).click();
+    await expect(page.getByText('Invalid credentials.')).toBeVisible();
+    await expect(page.getByRole('textbox', { name: 'Email' })).toHaveValue('demo@example.com');
+
+    await page.getByLabel('Password').fill('demo');
+    await page.getByRole('button', { name: 'Sign in' }).click();
+    await expect(page.getByRole('heading', { level: 1, name: 'Dashboard' })).toBeVisible();
+});
+
+test('the signup block shows server-side errors, then a flash toast after the redirect', async ({ page, allowHttpError }) => {
+    allowHttpError(/\/signup$/, 422);
+    expect((await page.goto('/signup'))?.status(), 'the page answers').toBe(200);
+    // skip the browser's own validation to reach the server's
+    await page.locator('form[name="registration"]').evaluate((form: HTMLFormElement) => (form.noValidate = true));
+    await page.getByRole('button', { name: 'Create account' }).click();
+    await expect(page.getByRole('textbox', { name: 'Name' })).toHaveAttribute('aria-invalid', 'true');
+
+    await page.getByRole('textbox', { name: 'Name' }).fill('Ada Lovelace');
+    await page.getByRole('textbox', { name: 'Email' }).fill('ada@example.com');
+    await page.getByLabel('Password').fill('correct horse battery');
+    await page.getByRole('checkbox', { name: 'I accept the terms' }).check();
+    await page.getByRole('button', { name: 'Create account' }).click();
+    await expect(page.getByRole('heading', { level: 1, name: 'Dashboard' })).toBeVisible();
+    await expect(page.getByRole('region', { name: 'Notifications' }).getByText('Welcome aboard!')).toBeVisible();
+});
+
 test('the forgot-password block confirms without telling whether the account exists', async ({ page }) => {
     expect((await page.goto('/forgot-password'))?.status(), 'the page answers').toBe(200);
     await page.getByRole('textbox', { name: 'Email' }).fill('nobody@example.com');
@@ -30,6 +72,51 @@ test('the settings layout marks the current section and the profile block saves'
     await expect(page.getByRole('navigation', { name: 'Main' }).getByRole('treeitem', { name: 'Settings' })).toHaveAttribute('aria-expanded', 'true');
     await page.getByRole('button', { name: 'Save changes' }).click();
     await expect(page.getByRole('region', { name: 'Notifications' }).getByText('Profile saved.')).toBeVisible();
+});
+
+test('the dashboard does not load unused autocomplete assets', async ({ page }) => {
+    const vendorRequests = collectAutocompleteAssetRequests(page);
+    await page.goto('/');
+    await controllersConnected(page);
+    expect(vendorRequests, 'autocomplete assets requested on the dashboard').toEqual([]);
+    await expect(page.locator('link[rel=stylesheet][href*="/ux-live-component/"]')).toHaveCount(0);
+});
+
+test('on a desktop the app layout hides the menu button, and its pages use no id twice', async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    for (const path of ['/', '/settings/profile']) {
+        await page.goto(path);
+        await expect(page.locator('#sidebar')).toBeVisible();
+        await expect(page.getByRole('button', { name: 'Open menu' })).toBeHidden();
+        const duplicates = await page.evaluate(() => {
+            const ids = [...document.querySelectorAll('[id]')].map((element) => element.id);
+            return ids.filter((id, index) => ids.indexOf(id) !== index);
+        });
+        expect(duplicates, path).toEqual([]);
+    }
+});
+
+test('on a desktop the navbar menu marks the current page, opens its submenus and visits their links', async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto('/settings/profile');
+    const menu = page.getByRole('navigation', { name: 'Site' });
+    const account = menu.getByRole('button', { name: 'Account' });
+    await expect(account).toHaveAttribute('aria-expanded', 'false');
+    await expect(account).toHaveCSS('font-weight', '600'); // it holds the current page
+    await account.click();
+    await expect(account).toHaveAttribute('aria-expanded', 'true');
+    await expect(menu.getByRole('link', { name: 'Profile' })).toHaveAttribute('aria-current', 'page');
+    await menu.getByRole('button', { name: 'Sign-in pages' }).click();
+    await menu.getByRole('link', { name: 'Sign up' }).click();
+    await expect(page.getByRole('heading', { name: 'Create an account' })).toBeVisible();
+
+    await page.goto('/');
+    await menu.getByRole('button', { name: 'Showcase' }).click();
+    await menu.getByRole('button', { name: 'Lab' }).click();
+    // the link leaves the app for UXor's public site, which the page guard blocks: its target is checked instead
+    const navbarMenus = menu.getByRole('link', { name: 'Navbar menus' });
+    await expect(navbarMenus).toBeVisible();
+    await expect(navbarMenus).toHaveAttribute('href', showcase.navbarMenus);
 });
 
 // the drawer's own behavior (Escape, the backdrop, the focus given back, a link closing it, Back): lab.mobile-nav
@@ -65,6 +152,65 @@ test('the not-found block answers 404 and passes axe', async ({ page, allowHttpE
     await expectA11y(page, { impact: 'serious' });
 });
 
+test('the app layout scrolls the document, so the keyboard scrolls it and Turbo restores it on Back', async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 500 });
+    await page.goto('/');
+    await page.keyboard.press('PageDown');
+    await expect.poll(() => page.evaluate(() => window.scrollY)).toBeGreaterThan(100);
+    await expect(page.locator('#sidebar')).toBeInViewport();
+
+    // Chromium animates the keyboard scroll: let it stop, so it does not move the position set next
+    await page.evaluate(() => new Promise<void>((resolve) => {
+        let last = -1;
+        const check = () => (window.scrollY === last ? resolve() : ((last = window.scrollY), setTimeout(check, 100)));
+        check();
+    }));
+    await page.evaluate(() => window.scrollTo({ top: 300, behavior: 'instant' }));
+    await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(300);
+    const main = page.getByRole('navigation', { name: 'Main' });
+    await main.getByRole('treeitem', { name: 'Settings' }).locator(':scope > [data-side-nav-toggle]').click();
+    await main.getByRole('treeitem', { name: 'Profile' }).click();
+    await expect(page.getByRole('heading', { level: 1, name: 'Settings' })).toBeVisible();
+    // the visit's scroll to the top is delivered with the next frame: WebKit can dispatch its scroll event after a Back
+    // sent at once, and Turbo then records it as the restored page's position (0)
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    await page.goBack();
+    await turboVisitDone(page);
+    await expect(page.getByRole('heading', { level: 1, name: 'Dashboard' })).toBeVisible();
+    await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(300);
+});
+
+test('the dashboard passes axe at phone width, its channel bars are meters', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto('/');
+    await expect(page.getByRole('meter', { name: 'Online store' })).toHaveAttribute('aria-valuenow', '64');
+    await expect(page.getByRole('region', { name: 'Recent orders' })).toHaveAttribute('tabindex', '0');
+    await expectA11y(page, { impact: 'serious' });
+});
+
+test('flash messages show on every layout: the logout notice on the auth layout, not later on the dashboard', async ({ page }) => {
+    expect((await page.goto('/login'))?.status(), 'the page answers').toBe(200);
+    await page.getByRole('textbox', { name: 'Email' }).fill('demo@example.com');
+    await page.getByLabel('Password').fill('demo');
+    const avatarArrived = avatarArrival(page);
+    await page.getByRole('button', { name: 'Sign in' }).click();
+    await expect(page.getByRole('heading', { level: 1, name: 'Dashboard' })).toBeVisible();
+    await avatarArrived();
+
+    await page.getByRole('button', { name: 'Sign out' }).click();
+    await expect(page).toHaveURL(/\/login$/);
+    await expect(page.getByRole('region', { name: 'Notifications' }).getByText('You are signed out.')).toBeVisible();
+    // the login form's csrf-protection controller is lazy: leaving before its module arrived cancels the request (a
+    // failed request, and the loader's console error in Firefox), so the next visit waits for the page to have loaded it
+    await expect
+        .poll(() => page.evaluate(() => performance.getEntriesByType('resource').some((entry) => entry.name.includes('/csrf_protection_controller-'))))
+        .toBe(true);
+
+    await page.goto('/');
+    await expect(page.getByRole('heading', { level: 1, name: 'Dashboard' })).toBeVisible();
+    await expect(page.getByText('You are signed out.')).toHaveCount(0);
+});
+
 test('every layout keeps the same toast region: a toast closed on another layout does not come back on Back', async ({ page }) => {
     expect((await page.goto('/settings/profile'))?.status(), 'the page answers').toBe(200);
     await page.getByRole('button', { name: 'Save changes' }).click();
@@ -90,6 +236,23 @@ test('every layout keeps the same toast region: a toast closed on another layout
     await expect(page.getByText('Profile saved.')).toHaveCount(0);
 });
 
+test('signing out requires POST: a direct GET to the logout URL does not sign the user out', async ({ page, allowHttpError }) => {
+    allowHttpError(/\/logout$/, 405);
+    expect((await page.goto('/login'))?.status(), 'the page answers').toBe(200);
+    const avatarArrived = avatarArrival(page);
+    await page.getByRole('textbox', { name: 'Email' }).fill('demo@example.com');
+    await page.getByLabel('Password').fill('demo');
+    await page.getByRole('button', { name: 'Sign in' }).click();
+    await expect(page.getByRole('button', { name: 'Sign out' })).toBeVisible();
+    await avatarArrived();
+
+    // A typed URL is always GET. The route rejects it before the firewall can consider a logout request.
+    const response = await page.goto('/logout');
+    expect(response?.status()).toBe(405);
+    await page.goto('/');
+    await expect(page.getByRole('button', { name: 'Sign out' })).toBeVisible();
+});
+
 type MainWithEntrance = HTMLElement & { observedEntrance?: string[] };
 
 async function observePageEntrance(page: Page) {
@@ -113,6 +276,26 @@ async function expectPageEntrance(page: Page, properties: string[]) {
     await expect.poll(() => main.evaluate((el: MainWithEntrance) => (el.observedEntrance ?? []).slice().sort())).toEqual(properties);
     await expect(main).toHaveCSS('pointer-events', 'auto');
     await expect(page.locator('html')).not.toHaveAttribute('data-shell-transition');
+}
+
+for (const motion of ['no-preference', 'reduce'] as const) {
+    test(`dashboard and settings enter on load, a forward visit and Back with ${motion} motion`, async ({ page }) => {
+        await page.emulateMedia({ reducedMotion: motion });
+        await observePageEntrance(page);
+        expect((await page.goto('/'))?.status(), 'the page answers').toBe(200);
+        const onArrival = motion === 'reduce' ? [] : ['opacity', 'translate'];
+        await expectPageEntrance(page, onArrival);
+
+        const sameDocument = await markDocument(page);
+        const site = page.getByRole('navigation', { name: 'Site' });
+        await site.getByRole('button', { name: 'Account' }).click();
+        await turboOperation(page, { url: '/settings/profile' }, () => site.getByRole('link', { name: 'Profile' }).click());
+        await expectPageEntrance(page, onArrival);
+
+        await turboOperation(page, { url: '/' }, () => page.goBack());
+        await expectPageEntrance(page, motion === 'reduce' ? [] : ['opacity']);
+        await sameDocument.expectKept();
+    });
 }
 
 test('a cached settings preview stays still and the fresh response enters', async ({ page }) => {
@@ -170,6 +353,22 @@ test('a page whose tracked importmap changed between two visits, as after a depl
     await expect(settings.getByRole('link', { name: 'Billing' })).toHaveAttribute('aria-current', 'page');
     await turboVisitDone(page);
 });
+
+// Application layouts fit a phone in both color schemes.
+for (const colorScheme of ['light', 'dark'] as const) {
+    test.describe(`${colorScheme} theme at phone width`, () => {
+        test.use({ viewport: { width: 390, height: 844 }, colorScheme });
+
+        for (const path of ['/', '/login', '/settings/profile']) {
+            test(`${path} does not scroll sideways`, async ({ page }) => {
+                await page.goto(path);
+                await expect(page.getByRole('heading', { level: 1 }).first()).toBeVisible();
+                const widths = await page.evaluate(() => ({ scroll: document.documentElement.scrollWidth, client: document.documentElement.clientWidth }));
+                expect(widths.scroll).toBeLessThanOrEqual(widths.client);
+            });
+        }
+    });
+}
 
 // Every application route also fits the narrowest phone.
 test.describe('at 320px', () => {

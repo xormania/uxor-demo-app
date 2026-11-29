@@ -7,6 +7,7 @@
 
 // The layouts and blocks as pages of the app (pages.spec.ts)
 export const demoPages = {
+    dashboard: '/',
     login: '/login',
     signup: '/signup',
     'forgot-password': '/forgot-password',
