@@ -19,9 +19,11 @@ if (!wsEndpoint) {
     throw new Error('PW_BROWSER_WS_ENDPOINT is not set: start a browser server from the pinned image named above.');
 }
 
-// the app's address, and the only host and port of this machine the browser can reach
-const app = new URL(process.env.APP_URL ?? 'https://localhost');
-const appHostAndPort = `${app.hostname}:${app.port || ('https:' === app.protocol ? '443' : '80')}`;
+// The app's address, and the only host and port of this machine the browser can reach. APP_URL has no default: without
+// it, or without its port, the tests refuse to run and say what to set (tests/e2e/fixtures.ts), and nothing is exposed.
+const appURL = process.env.APP_URL;
+const app = appURL && URL.canParse(appURL) ? new URL(appURL) : undefined;
+const appHostAndPort = app ? `${app.hostname}:${app.port || ('https:' === app.protocol ? '443' : '80')}` : undefined;
 
 export default defineConfig({
     testDir: './tests/e2e',
@@ -35,10 +37,10 @@ export default defineConfig({
         toHaveScreenshot: { animations: 'disabled', caret: 'hide' },
     },
     use: {
-        baseURL: process.env.APP_URL ?? 'https://localhost',
+        baseURL: appURL,
         // Caddy's local certificate authority signs https://localhost (the source's setting for its Caddy address)
         ignoreHTTPSErrors: true,
-        connectOptions: { wsEndpoint, exposeNetwork: appHostAndPort },
+        connectOptions: { wsEndpoint, ...(appHostAndPort ? { exposeNetwork: appHostAndPort } : {}) },
         trace: 'retain-on-failure',
     },
     projects: [
