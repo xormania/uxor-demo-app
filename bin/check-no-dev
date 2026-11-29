@@ -23,21 +23,98 @@ declare(strict_types=1);
 
 const DASHBOARD = '/';
 
-/** @return array{int, string, string} */
-function run(array $command, string $cwd, array $env = []): array
+/**
+ * The exit status, standard output and standard error of a command, run without a shell. Its output goes to temporary
+ * files, not pipes, so a child that writes more than a pipe holds can never block. It is stopped once $timeout seconds
+ * have passed: its status is then 124, and its standard error ends with a line saying so.
+ *
+ * @return array{int, string, string}
+ */
+function run(array $command, string $cwd, array $env = [], int $timeout = 300): array
 {
+    $out = tmpfile();
+    $err = tmpfile();
     $pipes = [];
-    $process = proc_open($command, [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, $cwd, [] === $env ? null : $env + getenv());
+    $process = proc_open($command, [0 => ['file', '/dev/null', 'r'], 1 => $out, 2 => $err], $pipes, $cwd, [] === $env ? null : $env + getenv());
     if (!is_resource($process)) {
         return [127, '', 'could not start '.$command[0]];
     }
-    fclose($pipes[0]);
-    $out = (string) stream_get_contents($pipes[1]);
-    $err = (string) stream_get_contents($pipes[2]);
-    fclose($pipes[1]);
-    fclose($pipes[2]);
+    $deadline = microtime(true) + $timeout;
+    $stopped = false;
+    while (true) {
+        $state = proc_get_status($process);
+        if (!$state['running']) {
+            $status = (int) $state['exitcode'];
+            break;
+        }
+        if (microtime(true) >= $deadline) {
+            proc_terminate($process, 15);
+            for ($i = 0; $i < 50 && proc_get_status($process)['running']; ++$i) {
+                usleep(100_000);
+            }
+            if (proc_get_status($process)['running']) {
+                proc_terminate($process, 9);
+            }
+            [$status, $stopped] = [124, true];
+            break;
+        }
+        usleep(5_000);
+    }
+    proc_close($process);
+    rewind($out);
+    rewind($err);
+    $stdout = (string) stream_get_contents($out);
+    $stderr = (string) stream_get_contents($err);
+    fclose($out);
+    fclose($err);
+    if ($stopped) {
+        $stderr .= \sprintf("\n[stopped after %d s without exiting: %s]", $timeout, implode(' ', array_slice($command, 0, 3)));
+    }
 
-    return [proc_close($process), $out, $err];
+    return [$status, $stdout, $stderr];
+}
+
+/**
+ * This script again, in one of its probe modes, under a bound of its own that does not rely on run(): whether it ended
+ * within $limit seconds, and what it printed.
+ *
+ * @return array{bool, string}
+ */
+function probe(string $mode, int $limit): array
+{
+    $log = (string) tempnam(sys_get_temp_dir(), 'probe-');
+    $process = proc_open([PHP_BINARY, __FILE__, '--probe='.$mode], [0 => ['file', '/dev/null', 'r'], 1 => ['file', $log, 'w'], 2 => ['file', $log, 'a']], $pipes);
+    $ended = false;
+    for ($deadline = microtime(true) + $limit; microtime(true) < $deadline; usleep(50_000)) {
+        if (!proc_get_status($process)['running']) {
+            $ended = true;
+            break;
+        }
+    }
+    if (!$ended) {
+        proc_terminate($process, 9);
+    }
+    proc_close($process);
+    $printed = (string) file_get_contents($log);
+    unlink($log);
+
+    return [$ended, $printed];
+}
+
+/** The probe modes: run() on a child that floods its standard error, and on one that does not end by itself. */
+function probeMode(string $mode): int
+{
+    if ('flood' === $mode) {
+        [$status, $out, $err] = run([PHP_BINARY, '-r', 'fwrite(STDERR, str_repeat("x", 300000)); echo "done";'], sys_get_temp_dir());
+        echo json_encode([$status, $out, strlen($err)]);
+
+        return 0;
+    }
+    $start = microtime(true);
+    [$status, , $err] = run([PHP_BINARY, '-r', 'sleep(60);'], sys_get_temp_dir(), [], 2);
+    echo json_encode([$status, microtime(true) - $start < 6, str_contains($err, 'stopped after 2 s')]);
+
+    return 0;
 }
 
 function tail(string $text, int $lines = 20): string
@@ -184,7 +261,7 @@ function check(string $root, string $tmp): array
     }
     // Production, as a deployment runs it: the guard's opt-in and a secret no file holds
     $env = ['APP_ENV' => 'prod', 'APP_DEBUG' => '0', 'UXOR_DEMO_ALLOW_PRODUCTION' => '1', 'APP_SECRET' => bin2hex(random_bytes(32))];
-    [$status, $out, $err] = run(['composer', 'install', '--no-dev', '--no-interaction', '--no-progress', '--optimize-autoloader'], $app, $env);
+    [$status, $out, $err] = run(['composer', 'install', '--no-dev', '--no-interaction', '--no-progress', '--optimize-autoloader'], $app, $env, 900);
     if (0 !== $status) {
         $install->fail('composer', 'composer install --no-dev', \sprintf('exited %d:%s', $status, "\n".tail($out."\n".$err, 15)));
 
@@ -203,7 +280,7 @@ function check(string $root, string $tmp): array
 
     $phases[] = $build = new Phase('build');
     foreach ([['tailwind:build', '--minify'], ['asset-map:compile']] as $command) {
-        [$status, $out, $err] = run([PHP_BINARY, 'bin/console', ...$command, '--no-interaction'], $app, $env);
+        [$status, $out, $err] = run([PHP_BINARY, 'bin/console', ...$command, '--no-interaction'], $app, $env, 600);
         if (0 !== $status) {
             $build->fail('build', 'bin/console '.implode(' ', $command), \sprintf('exited %d:%s', $status, "\n".tail($out."\n".$err, 15)));
         }
@@ -277,6 +354,12 @@ function selfTest(): int
             $failures[] = \sprintf("%s\n    expected %s\n    actual   %s", $case, json_encode($expected), json_encode($actual));
         }
     };
+    // run() on children that test its two failure modes, each in a bounded probe: an end, never a hang
+    [$ended, $printed] = probe('flood', 15);
+    $expect('a child writing 300 KB to standard error ends with its result', [$ended, json_decode($printed, true)], [true, [0, 'done', 300000]]);
+    [$ended, $printed] = probe('stall', 15);
+    $expect('a child that does not end is stopped at its bound', [$ended, json_decode($printed, true)], [true, [124, true, true]]);
+
     $expect('a status line', statusOf(['HTTP/1.1 404 Not Found', 'Content-Type: text/html']), 404);
     $expect('no response', statusOf([]), 0);
     $expect('the last response\'s header', headerOf(['HTTP/1.1 301 Moved', 'Content-Type: text/html', 'HTTP/1.1 200 OK', 'content-type: text/css; charset=UTF-8'], 'Content-Type'), 'text/css; charset=UTF-8');
@@ -298,7 +381,10 @@ function selfTest(): int
     return [] === $failures ? 0 : 1;
 }
 
-$options = getopt('', ['keep', 'self-test']);
+$options = getopt('', ['keep', 'self-test', 'probe:']);
+if (isset($options['probe'])) {
+    exit(probeMode((string) $options['probe']));
+}
 if (isset($options['self-test'])) {
     exit(selfTest());
 }
