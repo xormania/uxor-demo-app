@@ -147,6 +147,12 @@ final class DemoAppController extends AbstractController
         return $this->render('demo_app/settings_billing.html.twig');
     }
 
+    #[Route('/blank', name: 'app_demo_blank', methods: ['GET'])]
+    public function blank(): Response
+    {
+        return $this->render('demo_app/blank.html.twig');
+    }
+
     #[Route('/not-found', name: 'app_demo_not_found', methods: ['GET'])]
     public function notFound(): Response
     {
