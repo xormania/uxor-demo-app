@@ -13,7 +13,6 @@ use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Style\SymfonyStyle;
 use Symfony\Component\DependencyInjection\Attribute\Autowire;
 use Symfony\Component\Filesystem\Filesystem;
-use Symfony\Component\Filesystem\Path;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpKernel\HttpKernelInterface;
 use Symfony\Component\HttpKernel\TerminableInterface;
@@ -82,95 +81,13 @@ final class ExportStaticCommand
             return Command::FAILURE;
         }
 
+        $dir = new StaticTourDirectory($this->projectDir)->outputDirectory($io, $dir);
+        if (\is_int($dir)) {
+            return $dir;
+        }
+        new StaticTourAssets($this->importMap, $this->projectDir)->copyAssets($assets, $dir);
+
         $filesystem = new Filesystem();
-        // Untested: no test can make getcwd() fail in the process that runs it.
-        $cwd = getcwd();
-        if (false === $cwd) {
-            $io->error(
-                'The current directory cannot be read, so the directory for the static tour cannot be resolved.',
-            );
-
-            return Command::FAILURE;
-        }
-        $dir = Path::makeAbsolute($dir, $cwd);
-        if (Path::isBasePath($dir, $this->projectDir) || Path::isBasePath($this->projectDir, $dir)) {
-            $io->error('Choose a directory outside the application for the static tour.');
-
-            return Command::INVALID;
-        }
-        if (is_link($dir) || file_exists($dir) && !is_dir($dir)) {
-            $io->error(\sprintf(
-                '%s is not an empty directory. Choose an empty or new one, so no earlier export is mixed in.',
-                $dir,
-            ));
-
-            return Command::INVALID;
-        }
-        if (file_exists($dir)) {
-            // scandir() reports why it failed as a warning: keep it for the message, so it does not escape the command.
-            $reason = 'no reason given';
-            set_error_handler(static function (int $_level, string $message) use (&$reason): bool {
-                $reason = $message;
-
-                return true;
-            });
-            try {
-                $entries = scandir($dir);
-            } finally {
-                restore_error_handler();
-            }
-            if (false === $entries) {
-                $io->error(\sprintf('%s cannot be listed, so it cannot be checked to be empty: %s', $dir, $reason));
-
-                return Command::INVALID;
-            }
-            if ([] !== array_diff($entries, ['.', '..'])) {
-                $io->error(\sprintf(
-                    '%s is not an empty directory. Choose an empty or new one, so no earlier export is mixed in.',
-                    $dir,
-                ));
-
-                return Command::INVALID;
-            }
-        }
-
-        // AssetMapper keeps old fingerprinted assets on a warm build. Publish only the files named by this compile, so
-        // removed styles and scripts cannot reappear in the tour.
-        $manifest = json_decode(
-            $filesystem->readFile($assets . '/' . AssetMapper::MANIFEST_FILE_NAME),
-            true,
-            flags: \JSON_THROW_ON_ERROR,
-        );
-        if (!\is_array($manifest)) {
-            throw new \UnexpectedValueException(\sprintf(
-                'The compiled assets\' manifest is not a list of assets: %s.',
-                get_debug_type($manifest),
-            ));
-        }
-        // The entrypoints' names are checked before anything is copied, so a bad one leaves the directory empty.
-        $metadata = [AssetMapper::MANIFEST_FILE_NAME, ImportMapGenerator::IMPORT_MAP_CACHE_FILENAME];
-        foreach ($this->importMap->getEntrypointNames() as $entrypoint) {
-            if (!\is_string($entrypoint)) {
-                throw new \UnexpectedValueException(\sprintf(
-                    'An import map entrypoint is not named by a string: %s.',
-                    get_debug_type($entrypoint),
-                ));
-            }
-            $metadata[] = \sprintf(ImportMapGenerator::ENTRYPOINT_CACHE_FILENAME_PATTERN, $entrypoint);
-        }
-        foreach ($manifest as $path) {
-            if (!\is_string($path) || !str_starts_with($path, '/assets/') || !Path::isBasePath('/assets', $path)) {
-                throw new \UnexpectedValueException(\sprintf(
-                    'Compiled asset lies outside /assets/: %s.',
-                    \is_string($path) ? $path : get_debug_type($path),
-                ));
-            }
-            $filesystem->copy($this->projectDir . '/public' . $path, $dir . $path);
-        }
-        foreach ($metadata as $file) {
-            $filesystem->copy($assets . '/' . $file, $dir . '/assets/' . $file);
-        }
-
         foreach (self::PAGES as $path => $file) {
             $filesystem->dumpFile($dir . '/' . $file, $this->render($basePath, $path));
         }
