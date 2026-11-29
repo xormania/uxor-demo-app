@@ -29,7 +29,7 @@ vendor/
 .env.test
 # files a contributor's tools write locally, which hold home paths or local state
 .mcp.json
-.codex/
+.codex/config.toml
 .uxor/
 .agents/
 .claude/
