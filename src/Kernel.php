@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 namespace App;
 
 use Symfony\Bundle\FrameworkBundle\Kernel\MicroKernelTrait;
@@ -10,10 +12,44 @@ class Kernel extends BaseKernel
     use MicroKernelTrait;
 
     /**
+     * The app's public copy is its static tour; a production server must opt in deliberately and supply its own
+     * secret.
+     */
+    public function boot(): void
+    {
+        if ('prod' === $this->environment) {
+            $allowed = self::environmentValue('UXOR_DEMO_ALLOW_PRODUCTION');
+            if ('1' !== $allowed) {
+                throw new \LogicException(
+                    'The dynamic UXor demo is development-only. Publish its static export, or set UXOR_DEMO_ALLOW_PRODUCTION=1 to acknowledge the production risk.',
+                );
+            }
+
+            $secret = self::environmentValue('APP_SECRET');
+            // the empty value, the app's committed development and test values, and the usual placeholders
+            $known = ['', 'bb87c59305631c886d88352da84371b1', '$ecretf0rt3st', '!ChangeMe!', '!ChangeThisSecret!'];
+            if (null === $secret || \strlen($secret) < 32 || \in_array($secret, $known, true)) {
+                throw new \LogicException(
+                    'A dynamic production demo needs a unique APP_SECRET of at least 32 characters; the committed development and test values are refused.',
+                );
+            }
+        }
+
+        parent::boot();
+    }
+
+    /**
      * @return list<string> An array of allowed values for APP_ENV
      */
     private function getAllowedEnvs(): array
     {
         return ['prod', 'dev', 'test'];
+    }
+
+    private static function environmentValue(string $name): ?string
+    {
+        $value = $_SERVER[$name] ?? $_ENV[$name] ?? getenv($name);
+
+        return \is_string($value) ? $value : null;
     }
 }
