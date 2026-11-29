@@ -1,0 +1,231 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+/*
+ * The check of an exported static tour (work order A-EXP2, A-EXP4), over the directory `app:export-static` wrote:
+ *
+ * - files: the nine pages are there, and so is the compiled assets' manifest. A missing index or not-found page fails
+ *   by name, since the static host serves those two at the site's root and for every unknown address.
+ * - links: every link, stylesheet, script, image and importmap address in every exported page points under the base
+ *   path to a file the export holds (a directory address to its index.html). An address on another site is left
+ *   alone; one on this site outside the base path fails, as it would on GitHub Pages.
+ *
+ *     php bin/check-export <dir> --base-path=/uxor-demo-app
+ *     php bin/check-export --self-test
+ *
+ * Exit: 0 passed; 1 failed; 2 bad usage (no directory, or a base path that is not a URL path).
+ */
+
+/** Each page of the static tour, at the paths of DA2, as the export saves it. */
+const PAGES = [
+    'index.html', 'login/index.html', 'signup/index.html', 'forgot-password/index.html', 'settings/profile/index.html',
+    'settings/notifications/index.html', 'settings/billing/index.html', 'blank/index.html', 'not-found/index.html',
+];
+const REQUIRED = ['assets/manifest.json'];
+
+function problem(string $kind, string $path, string $detail): array
+{
+    return ['kind' => $kind, 'path' => $path, 'detail' => $detail];
+}
+
+/** @return list<array{kind: string, path: string, detail: string}> */
+function fileProblems(string $dir): array
+{
+    $problems = [];
+    foreach ([...PAGES, ...REQUIRED] as $file) {
+        if (!is_file($dir.'/'.$file)) {
+            $why = match ($file) {
+                'index.html' => 'the index page is missing: the site\'s root answers 404',
+                'not-found/index.html' => 'the not-found page is missing',
+                default => 'missing from the export',
+            };
+            $problems[] = problem('missing', $file, $why);
+        }
+    }
+
+    return $problems;
+}
+
+/** @return list<string> every address an exported page refers to: links, stylesheets, scripts, images and the importmap */
+function addresses(string $html): array
+{
+    $document = \Dom\HTMLDocument::createFromString($html, LIBXML_NOERROR);
+    $found = [];
+    foreach (['a[href]' => 'href', 'link[href]' => 'href', 'script[src]' => 'src', 'img[src]' => 'src', 'form[action]' => 'action'] as $selector => $attribute) {
+        foreach ($document->querySelectorAll($selector) as $element) {
+            $found[] = (string) $element->getAttribute($attribute);
+        }
+    }
+    foreach ($document->querySelectorAll('script[type="importmap"]') as $script) {
+        $map = json_decode((string) $script->textContent, true);
+        foreach (is_array($map) ? (array) ($map['imports'] ?? []) : [] as $url) {
+            if (is_string($url)) {
+                $found[] = $url;
+            }
+        }
+    }
+
+    return $found;
+}
+
+/**
+ * The file an address of the page at $page (its path in the export) serves, or a problem. Addresses on another site,
+ * in-page anchors and other schemes are not the export's.
+ *
+ * @return array{0: ?string, 1: ?string} [file in the export, or null; problem, or null]
+ */
+function target(string $address, string $page, string $base): array
+{
+    $address = trim($address);
+    if ('' === $address || str_starts_with($address, '#') || preg_match('#^(?:[a-z][a-z0-9+.-]*:|//)#i', $address)) {
+        return [null, null];
+    }
+    $path = (string) preg_replace('/[?#].*$/s', '', $address);
+    if (!str_starts_with($path, '/')) {
+        $path = '/'.ltrim(dirname('/'.$page), '/').'/'.$path;
+        $path = $base.preg_replace('#/+#', '/', $path);
+    }
+    if ($path !== $base && !str_starts_with($path, $base.'/')) {
+        return [null, 'not under the base path '.$base];
+    }
+    $segments = [];
+    foreach (explode('/', substr($path, strlen($base))) as $segment) {
+        if ('..' === $segment) {
+            array_pop($segments);
+        } elseif ('' !== $segment && '.' !== $segment) {
+            $segments[] = rawurldecode($segment);
+        }
+    }
+    $file = implode('/', $segments);
+    if ('' === $file || str_ends_with($path, '/')) {
+        $file = ('' === $file ? '' : $file.'/').'index.html';
+    }
+
+    return [$file, null];
+}
+
+/** @return list<array{kind: string, path: string, detail: string}> */
+function linkProblems(string $dir, string $base): array
+{
+    $problems = [];
+    $iterator = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($dir, FilesystemIterator::SKIP_DOTS));
+    $pages = [];
+    foreach ($iterator as $file) {
+        if (str_ends_with((string) $file, '.html')) {
+            $pages[] = substr((string) $file, strlen($dir) + 1);
+        }
+    }
+    sort($pages);
+    foreach ($pages as $page) {
+        foreach (array_unique(addresses((string) file_get_contents($dir.'/'.$page))) as $address) {
+            [$file, $why] = target($address, $page, $base);
+            if (null !== $why) {
+                $problems[] = problem('outside', $page, $address.': '.$why);
+            } elseif (null !== $file && !is_file($dir.'/'.$file) && !is_file($dir.'/'.$file.'/index.html')) {
+                $problems[] = problem('broken', $page, $address.': no '.$file.' in the export');
+            }
+        }
+    }
+
+    return $problems;
+}
+
+function report(array $problems): int
+{
+    foreach ($problems as $p) {
+        echo \sprintf("  %s  %s: %s\n", $p['kind'], $p['path'], $p['detail']);
+    }
+    echo [] === $problems ? "export check: passed\n" : \sprintf("export check: failed (%d problems)\n", count($problems));
+
+    return [] === $problems ? 0 : 1;
+}
+
+/** The checks on fixture exports, offline. */
+function selfTest(): int
+{
+    $failures = [];
+    $cases = 0;
+    $tmp = sys_get_temp_dir().'/app-export-check-self-'.bin2hex(random_bytes(6));
+    $base = '/uxor-demo-app';
+    $page = static fn (string $body): string => '<!DOCTYPE html><html><head><link rel="stylesheet" href="/uxor-demo-app/assets/styles/app-1.css">'
+        .'<script type="importmap">{"imports":{"app":"/uxor-demo-app/assets/app-1.js"}}</script></head><body>'.$body.'</body></html>';
+    $build = static function (string $name, array $drop = [], array $extra = []) use ($tmp, $page): string {
+        $dir = $tmp.'/'.$name;
+        $files = ['assets/manifest.json' => '{}', 'assets/styles/app-1.css' => 'a{}', 'assets/app-1.js' => ''];
+        foreach (PAGES as $file) {
+            $files[$file] = $page('<a href="/uxor-demo-app/login/">Sign in</a> <a href="./">Here</a> <a href="https://xormania.github.io/uxor/">Gallery</a>');
+        }
+        foreach ([...$extra] as $file => $content) {
+            $files[$file] = $content;
+        }
+        foreach ($drop as $file) {
+            unset($files[$file]);
+        }
+        foreach ($files as $file => $content) {
+            @mkdir(dirname($dir.'/'.$file), 0777, true);
+            file_put_contents($dir.'/'.$file, $content);
+        }
+
+        return $dir;
+    };
+    $expect = static function (string $case, array $problems, array $kinds) use (&$failures, &$cases): void {
+        ++$cases;
+        $actual = array_map(static fn (array $p): string => $p['kind'].' '.$p['path'], $problems);
+        if ($actual !== $kinds) {
+            $failures[] = \sprintf("%s\n    expected %s\n    actual   %s", $case, json_encode($kinds), json_encode($actual));
+        }
+    };
+    $same = static function (string $case, mixed $actual, mixed $expected) use (&$failures, &$cases): void {
+        ++$cases;
+        if ($actual !== $expected) {
+            $failures[] = \sprintf("%s\n    expected %s\n    actual   %s", $case, json_encode($expected), json_encode($actual));
+        }
+    };
+    try {
+        $good = $build('good');
+        $expect('a complete export', [...fileProblems($good), ...linkProblems($good, $base)], []);
+        $expect('no index page', fileProblems($build('no-index', ['index.html'])), ['missing index.html']);
+        $expect('no not-found page', fileProblems($build('no-not-found', ['not-found/index.html'])), ['missing not-found/index.html']);
+        $expect('no assets manifest', fileProblems($build('no-manifest', ['assets/manifest.json'])), ['missing assets/manifest.json']);
+        $broken = $build('broken', [], ['blank/index.html' => $page('<a href="/uxor-demo-app/settings/security/">x</a>')]);
+        $expect('a link to a page the export lacks', linkProblems($broken, $base), ['broken blank/index.html']);
+        $outside = $build('outside', [], ['signup/index.html' => $page('<a href="/login/">x</a>')]);
+        $expect('a link outside the base path', linkProblems($outside, $base), ['outside signup/index.html']);
+        $asset = $build('asset', ['assets/styles/app-1.css']);
+        $expect('a stylesheet the export lacks', linkProblems($asset, $base), array_map(static fn (string $p): string => 'broken '.$p, (static function () { $p = PAGES; sort($p); return $p; })()));
+        $import = $build('import', ['assets/app-1.js']);
+        $same('an importmap entry the export lacks', count(linkProblems($import, $base)), 9);
+        $same('a relative link up from a nested page', target('../profile/', 'settings/billing/index.html', $base), ['settings/profile/index.html', null]);
+        $same('the base path itself', target('/uxor-demo-app', 'login/index.html', $base), ['index.html', null]);
+        $same('another site', target('https://xormania.github.io/uxor/', 'index.html', $base), [null, null]);
+        $same('an anchor and a query', target('/uxor-demo-app/login/?x=1#form', 'index.html', $base), ['login/index.html', null]);
+    } finally {
+        if (is_dir($tmp)) {
+            foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($tmp, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::CHILD_FIRST) as $item) {
+                $item->isDir() && !$item->isLink() ? rmdir((string) $item) : unlink((string) $item);
+            }
+            rmdir($tmp);
+        }
+    }
+    foreach ($failures as $failure) {
+        echo 'FAIL self-test: ', $failure, "\n";
+    }
+    echo [] === $failures ? \sprintf("PASS self-test: %d cases\n", $cases) : \sprintf("self-test: %d of %d cases failed\n", count($failures), $cases);
+
+    return [] === $failures ? 0 : 1;
+}
+
+$options = getopt('', ['base-path:', 'self-test'], $rest);
+if (isset($options['self-test'])) {
+    exit(selfTest());
+}
+$dir = $argv[$rest] ?? null;
+$base = rtrim((string) ($options['base-path'] ?? ''), '/');
+if (!is_string($dir) || !is_dir($dir) || ('' !== $base && !preg_match('#^(/[A-Za-z0-9._-]+)+$#', $base))) {
+    fwrite(STDERR, "Usage: php bin/check-export <exported directory> --base-path=/uxor-demo-app\n");
+    exit(2);
+}
+$dir = rtrim((string) realpath($dir), '/');
+exit(report([...fileProblems($dir), ...linkProblems($dir, $base)]));
