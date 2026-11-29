@@ -12,6 +12,9 @@ declare(strict_types=1);
  *   not ignored. So a dependency cannot switch on a Mate extension, or bring agent instructions, unreviewed. The four
  *   files Mate's discovery rewrites on every install are committed, and they hold its managed blocks, balanced:
  *   discovery reports success even when it wrote nothing, so the files are compared, never its exit status.
+ * - Every package Flex's restriction covers (the components symfony/symfony replaces) is locked on the line
+ *   `extra.symfony.require` names: Flex applies that restriction only once it is loaded, so a lock resolved without it
+ *   can leave a component on a later line, with no message.
  * - The committed recipe files equal a fresh `ux:install` of the recorded recipes at the recorded revision, into a
  *   temporary directory.
  * - The package's own tools (`uxor setup`, a preview; `uxor environment`; native Mago) run, and write nothing that is
@@ -35,6 +38,8 @@ const MATE_GUIDANCE = ['AGENTS.md', 'CLAUDE.md', 'mate/AGENT_INSTRUCTIONS.md', '
 const AGENTS_BLOCK = ['<!-- BEGIN AI_MATE_INSTRUCTIONS -->', '<!-- END AI_MATE_INSTRUCTIONS -->'];
 const CLAUDE_BLOCK = ['<!-- BEGIN AI_MATE_AGENTS_IMPORT -->', '<!-- END AI_MATE_AGENTS_IMPORT -->'];
 const DIFF_LINES = 40;
+/** Packagist's metadata of symfony/symfony: its versions, and for each the components it replaces. */
+const SYMFONY_METADATA = 'https://repo.packagist.org/p2/symfony/symfony.json';
 
 /** @return array{int, string, string} the exit status, standard output and standard error of a command, run without a shell */
 function run(array $command, string $cwd, array $env = []): array
@@ -384,6 +389,76 @@ function mateGuidanceProblems(callable $content): array
     return $problems;
 }
 
+/**
+ * Packagist's minified metadata (composer/2.0) as full versions: each entry repeats only what changed from the entry
+ * before it, and "__unset" removes a key.
+ *
+ * @param list<array<string, mixed>> $entries
+ * @return list<array<string, mixed>>
+ */
+function expandMinified(array $entries): array
+{
+    $current = [];
+    $versions = [];
+    foreach ($entries as $entry) {
+        foreach ($entry as $key => $value) {
+            if ('__unset' === $value) {
+                unset($current[$key]);
+            } else {
+                $current[$key] = $value;
+            }
+        }
+        $versions[] = $current;
+    }
+
+    return $versions;
+}
+
+/** The "X.Y." a line constraint such as "8.1.*" names, or null for a form this check does not read. */
+function linePrefix(string $constraint): ?string
+{
+    return preg_match('/^v?(\d+)\.(\d+)(?:\.\*)?$/', trim($constraint), $match) ? $match[1].'.'.$match[2].'.' : null;
+}
+
+/**
+ * What Flex's restriction covers on a line: the packages the newest stable symfony/symfony of that line replaces.
+ *
+ * @param list<array<string, mixed>> $versions
+ * @return ?list<string>
+ */
+function coveredPackages(array $versions, string $prefix): ?array
+{
+    $best = null;
+    foreach ($versions as $version) {
+        $number = ltrim((string) ($version['version'] ?? ''), 'v');
+        if (str_starts_with($number, $prefix) && preg_match('/^\d+\.\d+\.\d+$/', $number) && (null === $best || version_compare($number, $best[0], '>'))) {
+            $best = [$number, $version];
+        }
+    }
+
+    return null === $best ? null : array_map('strtolower', array_keys((array) ($best[1]['replace'] ?? [])));
+}
+
+/**
+ * Each locked package Flex's restriction covers, against the line.
+ *
+ * @param list<array<string, mixed>> $locked
+ * @param list<string> $covered
+ */
+function lineProblems(array $locked, array $covered, string $constraint, string $prefix): array
+{
+    $problems = [];
+    foreach ($locked as $package) {
+        $name = strtolower((string) ($package['name'] ?? ''));
+        $version = ltrim((string) ($package['version'] ?? ''), 'v');
+        if (in_array($name, $covered, true) && !str_starts_with($version, $prefix)) {
+            $problems[] = problem('off-line', $name, \sprintf('locked %s, outside extra.symfony.require "%s": symfony/symfony replaces it, so Flex\'s restriction covers it', (string) $package['version'], $constraint));
+        }
+    }
+
+    return $problems;
+}
+
 /** @param list<array{path: string, holds: string}> $edits */
 function editProblems(array $edits, callable $content): array
 {
@@ -529,6 +604,27 @@ function check(string $root, string $tmp): array
     }
     ['address' => $address, 'tag' => $tag, 'commit' => $commit] = $data['kit'];
 
+    $phases[] = $line = new Phase('symfony-line');
+    $manifest = json_decode((string) git($root, 'show', $head.':composer.json')[1], true);
+    $lock = json_decode((string) git($root, 'show', $head.':composer.lock')[1], true);
+    $constraint = $manifest['extra']['symfony']['require'] ?? null;
+    if (!is_string($constraint)) {
+        $line->add([problem('symfony-line', 'composer.json', 'sets no extra.symfony.require: the app\'s Symfony line is not held')]);
+    } elseif (null === $prefix = linePrefix($constraint)) {
+        $line->add([problem('symfony-line', 'composer.json', \sprintf('extra.symfony.require "%s" is not a line such as "8.1.*"', $constraint))]);
+    } else {
+        $metadata = @file_get_contents(SYMFONY_METADATA, false, stream_context_create(['http' => ['timeout' => 60]]));
+        $entries = false === $metadata ? null : (json_decode($metadata, true)['packages']['symfony/symfony'] ?? null);
+        $covered = is_array($entries) ? coveredPackages(expandMinified($entries), $prefix) : null;
+        if (!is_array($entries)) {
+            $line->error('could not read '.SYMFONY_METADATA);
+        } elseif (null === $covered) {
+            $line->add([problem('symfony-line', 'composer.json', \sprintf('no stable symfony/symfony on the line "%s"', $constraint))]);
+        } else {
+            $line->add(lineProblems([...($lock['packages'] ?? []), ...($lock['packages-dev'] ?? [])], $covered, $constraint, $prefix));
+        }
+    }
+
     $phases[] = $kit = new Phase('kit');
     [$status, $refs, $err] = run(['git', 'ls-remote', $address, 'refs/tags/'.$tag, 'refs/tags/'.$tag.'^{}'], $tmp);
     if (0 !== $status) {
@@ -670,6 +766,13 @@ function selfTest(): int
         }
     };
 
+    $same = static function (string $case, mixed $actual, mixed $expected) use (&$failures, &$cases): void {
+        ++$cases;
+        if ($actual !== $expected) {
+            $failures[] = \sprintf("%s\n    expected %s\n    actual   %s", $case, json_encode($expected), json_encode($actual));
+        }
+    };
+
     $record = [
         'schema' => 1,
         'kit' => ['address' => 'https://github.com/xormania/uxor', 'tag' => '0.3.5', 'commit' => str_repeat('a', 40)],
@@ -747,6 +850,23 @@ function selfTest(): int
     $expect('an AGENTS.md block without its end', mateGuidanceProblems($with(['AGENTS.md' => "<!-- BEGIN AI_MATE_INSTRUCTIONS -->\nAI Mate\n"])), ['mate-guidance AGENTS.md']);
     $expect('an AGENTS.md block twice', mateGuidanceProblems($with(['AGENTS.md' => str_repeat("<!-- BEGIN AI_MATE_INSTRUCTIONS -->\nx\n<!-- END AI_MATE_INSTRUCTIONS -->\n", 2)])), ['mate-guidance AGENTS.md']);
     $expect('the instructions missing', mateGuidanceProblems($with(['mate/AGENT_INSTRUCTIONS.md' => null])), ['mate-guidance mate/AGENT_INSTRUCTIONS.md']);
+
+    $minified = expandMinified([
+        ['name' => 'symfony/symfony', 'version' => 'v8.2.0', 'replace' => ['symfony/mime' => 'self.version'], 'extra' => 'x'],
+        ['version' => 'v8.1.13', 'replace' => ['symfony/mime' => 'self.version', 'symfony/Stopwatch' => 'self.version']],
+        ['version' => 'v8.1.12', 'extra' => '__unset'],
+        ['version' => '8.1.x-dev'],
+    ]);
+    $same('minified metadata expanded', [$minified[2]['name'], array_key_exists('extra', $minified[2]), array_keys($minified[2]['replace'])], ['symfony/symfony', false, ['symfony/mime', 'symfony/Stopwatch']]);
+    $same('the newest stable of the line', coveredPackages($minified, '8.1.'), ['symfony/mime', 'symfony/stopwatch']);
+    $same('a line with no release', coveredPackages($minified, '8.3.'), null);
+    $same('a line constraint', [linePrefix('8.1.*'), linePrefix('8.1'), linePrefix('^8.1'), linePrefix('>=8.1')], ['8.1.', '8.1.', null, null]);
+    $locked = [
+        ['name' => 'symfony/mime', 'version' => 'v8.2.0'], ['name' => 'symfony/console', 'version' => 'v8.1.12'],
+        ['name' => 'symfony/service-contracts', 'version' => 'v3.8.1'], ['name' => 'symfony/stopwatch', 'version' => 'v8.2.0'],
+    ];
+    $expect('components off the line, and one not covered', lineProblems($locked, ['symfony/mime', 'symfony/console', 'symfony/stopwatch'], '8.1.*', '8.1.'), ['off-line symfony/mime', 'off-line symfony/stopwatch']);
+    $expect('every component on the line', lineProblems([['name' => 'symfony/mime', 'version' => 'v8.1.12']], ['symfony/mime'], '8.1.*', '8.1.'), []);
 
     $expect('the edit held', editProblems([['path' => 'm', 'holds' => 'null']], static fn (): string => "->set('x', null)"), []);
     $expect('the edit lost', editProblems([['path' => 'm', 'holds' => 'null']], static fn (): string => "->set('x', '8.4')"), ['edit m']);
