@@ -1,0 +1,66 @@
+# The app's CI (work order A-TST5, amendment B4). For now it runs the install check (bin/check-install) in the app's
+# own runtime image, since every file an install generates is generated there. PHPUnit and the browser tests join it
+# with A6.
+name: CI
+
+on:
+    push:
+    pull_request:
+    workflow_dispatch:
+
+permissions:
+    contents: read
+
+concurrency:
+    group: ci-${{ github.ref }}
+    cancel-in-progress: true
+
+jobs:
+    install-check:
+        name: Install check
+        runs-on: ubuntu-24.04
+        timeout-minutes: 30
+        steps:
+            - name: Check out the app
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+
+            - name: Build the runtime image
+              run: docker compose build php
+
+            # The check's own logic on fixtures, offline: a checker that cannot see a fault must not pass an install
+            - name: Test the install check
+              run: docker compose run --rm --no-deps --entrypoint php php bin/check-install --self-test
+
+            - name: Check the install
+              id: install-check
+              run: docker compose run --rm --no-deps --entrypoint php -v "$RUNNER_TEMP:/report" php bin/check-install --report=/report/install-check.json
+
+            # The package's Docker-backed Mago launcher needs a Docker host, which the runtime container is not given.
+            # It runs here on the ordinary development install. The step ends with the check's exit status, so a
+            # failing check fails CI, and it fails too when the check leaves files that are not ignored.
+            - name: Run the package's Mago checks
+              if: ${{ steps.install-check.outcome == 'success' }}
+              run: |
+                  docker compose run --rm --no-deps php composer install --no-interaction --no-progress
+                  vendor/bin/uxor-mago version
+                  status=0
+                  vendor/bin/uxor-mago --trust-project-code check || status=$?
+                  echo "uxor-mago --trust-project-code check exited $status"
+                  echo "uxor-mago --trust-project-code check exited $status" >> "$GITHUB_STEP_SUMMARY"
+                  changes=$(git status --porcelain)
+                  if [ -n "$changes" ]; then
+                      echo "The Mago checks left files that are not ignored:"
+                      echo "$changes"
+                      exit 1
+                  fi
+                  exit "$status"
+
+            - name: Keep the install check's report
+              if: ${{ always() }}
+              uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+              with:
+                  name: install-check
+                  path: ${{ runner.temp }}/install-check.json
+                  if-no-files-found: ignore

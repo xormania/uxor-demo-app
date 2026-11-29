@@ -1,0 +1,948 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+/*
+ * The install check: proves that this app holds UXor the way its install record says.
+ *
+ * - The record (uxor-install.json) names the kit, its tag and full commit, the Composer package, every recipe in
+ *   install order, the files the package's install writes (committed or ignored) and any change made after installing.
+ * - A fresh clone of HEAD, installed with Composer, leaves every committed file unchanged and writes nothing that is
+ *   not ignored. So a dependency cannot switch on a Mate extension, or bring agent instructions, unreviewed. The four
+ *   files Mate's discovery rewrites on every install are committed, and they hold its managed blocks, balanced:
+ *   discovery reports success even when it wrote nothing, so the files are compared, never its exit status.
+ * - Every package Flex's restriction covers (the components symfony/symfony replaces) is locked on the line
+ *   `extra.symfony.require` names: Flex applies that restriction only once it is loaded, so a lock resolved without it
+ *   can leave a component on a later line, with no message.
+ * - The committed recipe files equal a fresh `ux:install` of the recorded recipes at the recorded revision, into a
+ *   temporary directory.
+ * - The package's own tools (`uxor setup`, a preview; `uxor environment`; native Mago) run, and write nothing that is
+ *   not ignored.
+ *
+ * It runs in the app's runtime, where every file an install generates is generated:
+ *
+ *     docker compose run --rm --no-deps --entrypoint php php bin/check-install [--report=<file>] [--keep]
+ *     docker compose run --rm --no-deps --entrypoint php php bin/check-install --self-test
+ *
+ * It reads HEAD, not uncommitted edits, and writes only in a temporary directory, removed at the end unless --keep is
+ * given. It needs git, composer and the network (GitHub for the kit, Packagist for the packages).
+ *
+ * Exit: 0 every phase passed; 1 at least one failed; 2 a phase could not run (a missing tool, the network, a failing
+ * install), which is neither a pass nor a failure.
+ */
+
+const RECORD = 'uxor-install.json';
+/** What Mate's discovery rewrites on every install and update once mate/extensions.php exists. */
+const MATE_GUIDANCE = ['AGENTS.md', 'CLAUDE.md', 'mate/AGENT_INSTRUCTIONS.md', 'mate/extensions.php'];
+const AGENTS_BLOCK = ['<!-- BEGIN AI_MATE_INSTRUCTIONS -->', '<!-- END AI_MATE_INSTRUCTIONS -->'];
+const CLAUDE_BLOCK = ['<!-- BEGIN AI_MATE_AGENTS_IMPORT -->', '<!-- END AI_MATE_AGENTS_IMPORT -->'];
+const DIFF_LINES = 40;
+/** Packagist's metadata of symfony/symfony: its versions, and for each the components it replaces. */
+const SYMFONY_METADATA = 'https://repo.packagist.org/p2/symfony/symfony.json';
+
+/** @return array{int, string, string} the exit status, standard output and standard error of a command, run without a shell */
+function run(array $command, string $cwd, array $env = []): array
+{
+    $pipes = [];
+    $process = proc_open($command, [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, $cwd, [] === $env ? null : $env + getenv());
+    if (!is_resource($process)) {
+        return [127, '', 'could not start '.$command[0]];
+    }
+    fclose($pipes[0]);
+    $out = (string) stream_get_contents($pipes[1]);
+    $err = (string) stream_get_contents($pipes[2]);
+    fclose($pipes[1]);
+    fclose($pipes[2]);
+
+    return [proc_close($process), $out, $err];
+}
+
+/** Git in $repo. The checkout may belong to another user in a container: trust it for this command only. */
+function git(string $repo, string ...$args): array
+{
+    return run(['git', '-c', 'safe.directory=*', '-c', 'core.quotePath=false', '-C', $repo, ...$args], $repo);
+}
+
+function tail(string $text, int $lines = 20): string
+{
+    return implode("\n", array_slice(explode("\n", rtrim($text)), -$lines));
+}
+
+function problem(string $kind, string $path, string $detail): array
+{
+    return ['kind' => $kind, 'path' => $path, 'detail' => $detail];
+}
+
+/** @return array<string, list<string>> */
+function listFiles(string $dir, string $prefix = ''): array
+{
+    $files = [];
+    foreach (scandir($dir) ?: [] as $name) {
+        if ('.' === $name || '..' === $name) {
+            continue;
+        }
+        $path = $dir.'/'.$name;
+        if (is_dir($path) && !is_link($path)) {
+            $files = array_merge($files, listFiles($path, $prefix.$name.'/'));
+        } else {
+            $files[] = $prefix.$name;
+        }
+    }
+    sort($files);
+
+    return $files;
+}
+
+function removeTree(string $path): void
+{
+    if (is_link($path) || is_file($path)) {
+        unlink($path);
+
+        return;
+    }
+    if (!is_dir($path)) {
+        return;
+    }
+    foreach (scandir($path) ?: [] as $name) {
+        if ('.' !== $name && '..' !== $name) {
+            removeTree($path.'/'.$name);
+        }
+    }
+    rmdir($path);
+}
+
+function relativePathProblem(mixed $path): ?string
+{
+    if (!is_string($path) || '' === $path) {
+        return 'not a non-empty string';
+    }
+    if (str_starts_with($path, '/') || preg_match('#(^|/)\.\.(/|$)#', $path) || preg_match('#^[A-Za-z]:[\\\\/]#', $path)) {
+        return 'not a path inside the app';
+    }
+
+    return null;
+}
+
+/**
+ * The record's own problems, with the Composer manifest and lock it describes.
+ *
+ * @return list<array{kind: string, path: string, detail: string}>
+ */
+function recordProblems(mixed $record, mixed $manifest, mixed $lock): array
+{
+    $problems = [];
+    $add = static function (string $field, string $detail) use (&$problems): void {
+        $problems[] = problem('record', RECORD.' '.$field, $detail);
+    };
+    if (!is_array($record)) {
+        return [problem('record', RECORD, 'is not a JSON object')];
+    }
+    if (1 !== ($record['schema'] ?? null)) {
+        $add('schema', 'expected 1');
+    }
+    $kit = $record['kit'] ?? null;
+    if (!is_array($kit) || !is_string($kit['address'] ?? null) || !preg_match('#^https://[^\s:]+$#', $kit['address'])) {
+        $add('kit.address', 'expected the kit\'s https address, as ux:install --kit takes it before ":<tag>"');
+    }
+    if (!is_array($kit) || !is_string($kit['tag'] ?? null) || '' === $kit['tag']) {
+        $add('kit.tag', 'expected the tag installed');
+    }
+    if (!is_array($kit) || !is_string($kit['commit'] ?? null) || !preg_match('/^[0-9a-f]{40}$/', $kit['commit'])) {
+        $add('kit.commit', 'expected the full 40-character commit the tag names');
+    }
+    $package = $record['package'] ?? null;
+    if (!is_array($package) || !is_string($package['name'] ?? null) || !is_string($package['version'] ?? null)) {
+        $add('package', 'expected {"name", "version"}');
+    } else {
+        if (is_array($kit) && ($kit['tag'] ?? null) !== $package['version']) {
+            $add('package.version', \sprintf('"%s" differs from kit.tag "%s"', $package['version'], (string) ($kit['tag'] ?? '')));
+        }
+        if (!is_array($manifest) || !isset($manifest['require-dev'][$package['name']])) {
+            $add('package.name', \sprintf('composer.json does not hold %s in require-dev', $package['name']));
+        }
+        $locked = null;
+        foreach (is_array($lock) ? [...($lock['packages'] ?? []), ...($lock['packages-dev'] ?? [])] : [] as $entry) {
+            if (($entry['name'] ?? null) === $package['name']) {
+                $locked = ltrim((string) ($entry['version'] ?? ''), 'v');
+            }
+        }
+        if (null === $locked) {
+            $add('package.name', \sprintf('composer.lock does not lock %s', $package['name']));
+        } elseif ($locked !== ltrim($package['version'], 'v')) {
+            $add('package.version', \sprintf('"%s" differs from the version composer.lock locks, "%s"', $package['version'], $locked));
+        }
+    }
+    $recipes = $record['recipes'] ?? null;
+    if (!is_array($recipes) || [] === $recipes || !array_is_list($recipes)) {
+        $add('recipes', 'expected the installed recipes, in install order');
+    } else {
+        foreach ($recipes as $recipe) {
+            if (!is_string($recipe) || !preg_match('/^[a-z0-9][a-z0-9-]*$/', $recipe)) {
+                $add('recipes', \sprintf('%s is not a recipe name', json_encode($recipe)));
+            }
+        }
+        foreach (array_count_values(array_filter($recipes, 'is_string')) as $recipe => $count) {
+            if ($count > 1) {
+                $add('recipes', \sprintf('%s is listed %d times', $recipe, $count));
+            }
+        }
+    }
+    $runtime = $record['runtime'] ?? null;
+    if (!is_array($runtime) || !is_string($runtime['command'] ?? null) || !is_string($runtime['php'] ?? null) || !preg_match('/^\d+\.\d+$/', $runtime['php'])) {
+        $add('runtime', 'expected {"command", "php"}: the command that runs PHP in the app\'s runtime and its major.minor');
+    }
+    $files = $record['package_files'] ?? null;
+    if (!is_array($files)) {
+        $add('package_files', 'expected {"committed", "ignored", "edits", "notes"}');
+    } else {
+        foreach (['committed', 'ignored'] as $set) {
+            if (!is_array($files[$set] ?? null) || !array_is_list($files[$set])) {
+                $add('package_files.'.$set, 'expected a list of paths');
+                continue;
+            }
+            foreach ($files[$set] as $path) {
+                if (null !== $why = relativePathProblem($path)) {
+                    $add('package_files.'.$set, \sprintf('%s is %s', json_encode($path), $why));
+                }
+            }
+        }
+        $committed = is_array($files['committed'] ?? null) ? $files['committed'] : [];
+        $ignored = is_array($files['ignored'] ?? null) ? $files['ignored'] : [];
+        foreach (array_intersect($committed, $ignored) as $path) {
+            $add('package_files', \sprintf('%s is listed as committed and as ignored', $path));
+        }
+        foreach (array_diff(MATE_GUIDANCE, $committed) as $path) {
+            $add('package_files.committed', \sprintf('%s is not listed: Mate\'s discovery rewrites it on every install, so the app commits it and the check compares it', $path));
+        }
+        if (!is_array($files['edits'] ?? null) || !array_is_list($files['edits'])) {
+            $add('package_files.edits', 'expected a list of {"path", "holds", "reason"}');
+        } else {
+            foreach ($files['edits'] as $edit) {
+                if (!is_array($edit) || !is_string($edit['path'] ?? null) || !is_string($edit['holds'] ?? null) || '' === $edit['holds'] || !is_string($edit['reason'] ?? null) || '' === $edit['reason']) {
+                    $add('package_files.edits', \sprintf('%s is not {"path", "holds", "reason"}', json_encode($edit)));
+                } elseif (!in_array($edit['path'], $committed, true)) {
+                    $add('package_files.edits', \sprintf('%s is edited but not listed as committed', $edit['path']));
+                }
+            }
+        }
+        if (!is_array($files['notes'] ?? null) || [] !== array_filter($files['notes'], static fn (mixed $note): bool => !is_string($note))) {
+            $add('package_files.notes', 'expected a list of strings');
+        }
+    }
+    $changes = $record['local_changes'] ?? null;
+    if (!is_array($changes) || !array_is_list($changes)) {
+        $add('local_changes', 'expected a list of {"path", "reason"}');
+    } else {
+        foreach ($changes as $change) {
+            if (!is_array($change) || null !== relativePathProblem($change['path'] ?? null) || !is_string($change['reason'] ?? null) || '' === $change['reason']) {
+                $add('local_changes', \sprintf('%s is not {"path", "reason"}', json_encode($change)));
+            }
+        }
+    }
+
+    return $problems;
+}
+
+/**
+ * The recorded recipes against their declared recipe dependencies: every dependency recorded, each after the recipes
+ * it depends on. $dependencies gives a recipe's declared dependencies, or null when the kit has no such recipe.
+ *
+ * @param list<string> $recipes
+ * @param callable(string): ?list<string> $dependencies
+ */
+function closureProblems(array $recipes, callable $dependencies): array
+{
+    $problems = [];
+    $position = array_flip($recipes);
+    $seen = [];
+    $queue = $recipes;
+    while ([] !== $queue) {
+        $recipe = array_shift($queue);
+        if (isset($seen[$recipe])) {
+            continue;
+        }
+        $seen[$recipe] = true;
+        $declared = $dependencies($recipe);
+        if (null === $declared) {
+            $problems[] = problem('unknown-recipe', $recipe, 'the kit has no '.$recipe.'/manifest.json at the recorded commit');
+            continue;
+        }
+        foreach ($declared as $dependency) {
+            if (!isset($position[$dependency])) {
+                if (!isset($seen[$dependency]) && !in_array($dependency, $queue, true)) {
+                    $problems[] = problem('unrecorded-dependency', $dependency, \sprintf('a dependency of %s, not in the record', $recipe));
+                    $queue[] = $dependency;
+                }
+            } elseif (isset($position[$recipe]) && $position[$dependency] > $position[$recipe]) {
+                $problems[] = problem('order', $recipe, \sprintf('comes before its dependency %s', $dependency));
+            }
+        }
+    }
+
+    return $problems;
+}
+
+/** What `git status --porcelain=v1 -z` reports after a step that must leave the clone as committed. */
+function statusProblems(string $status, string $step): array
+{
+    $problems = [];
+    $entries = explode("\0", $status);
+    for ($i = 0; $i < count($entries); ++$i) {
+        $entry = $entries[$i];
+        if (strlen($entry) < 4) {
+            continue;
+        }
+        $code = substr($entry, 0, 2);
+        $path = substr($entry, 3);
+        if ('??' === $code) {
+            $problems[] = problem('untracked', $path, \sprintf('%s wrote it, and it is not ignored', $step));
+        } else {
+            $problems[] = problem('changed', $path, \sprintf('%s changed a committed file (%s)', $step, $code));
+            if (str_contains($code, 'R') || str_contains($code, 'C')) {
+                ++$i; // a rename or copy is followed by its original path
+            }
+        }
+    }
+
+    return $problems;
+}
+
+/**
+ * Committed files holding an absolute path of this run: a machine-specific value, not the app's.
+ *
+ * @param array<string, string> $contents path => content
+ * @param list<string> $paths the absolute paths of this run
+ */
+function absolutePathProblems(array $contents, array $paths): array
+{
+    $problems = [];
+    foreach ($contents as $file => $content) {
+        foreach (array_unique(array_filter($paths, static fn (string $path): bool => '' !== $path && '/' !== $path)) as $path) {
+            if (preg_match('#(?<![\w.-])'.preg_quote(rtrim($path, '/'), '#').'(?=[/"\'\s:;,)]|$)#m', $content)) {
+                $problems[] = problem('absolute-path', $file, 'holds '.$path);
+            }
+        }
+    }
+
+    return $problems;
+}
+
+/**
+ * A setup preview against the committed files: it changes nothing, and plans no action but "preserve" on a committed
+ * file. A planned action on an ignored file, such as creating the local client binding, is the machine's own.
+ *
+ * @param list<string> $committed
+ */
+function setupPlanProblems(array $result, array $committed): array
+{
+    $problems = [];
+    foreach ((array) ($result['changes'] ?? []) as $change) {
+        $problems[] = problem('setup-changed', (string) ($change['path'] ?? '?'), 'the preview changed it: '.(string) ($change['action'] ?? '?'));
+    }
+    foreach ((array) ($result['data']['files'] ?? []) as $file) {
+        $path = (string) ($file['path'] ?? '');
+        if (in_array($path, $committed, true) && 'preserve' !== ($file['action'] ?? null)) {
+            $problems[] = problem('setup-plans', $path, 'the preview plans '.(string) ($file['action'] ?? '?').' on a committed file');
+        }
+    }
+
+    return $problems;
+}
+
+/**
+ * The committed agent files hold Mate's managed blocks as discovery keeps them. A CLAUDE.md that only names AGENTS.md,
+ * without the import block, counts as bridged for Mate, which then writes nothing; an AGENTS.md whose block is missing,
+ * repeated or unbalanced is refused with a warning, and discovery still reports success.
+ *
+ * @param callable(string): ?string $content a committed file's content, or null when it is missing
+ */
+function mateGuidanceProblems(callable $content): array
+{
+    $problems = [];
+    $block = static function (string $text, array $markers): ?string {
+        [$start, $end] = $markers;
+        if (1 !== substr_count($text, $start) || 1 !== substr_count($text, $end) || strpos($text, $start) > strpos($text, $end)) {
+            return null;
+        }
+        $from = strpos($text, $start) + strlen($start);
+
+        return substr($text, $from, strpos($text, $end) - $from);
+    };
+    foreach (MATE_GUIDANCE as $path) {
+        if (null === $content($path) || '' === trim((string) $content($path))) {
+            $problems[] = problem('mate-guidance', $path, 'missing or empty after the install');
+        }
+    }
+    $claude = $content('CLAUDE.md');
+    if (null !== $claude) {
+        $import = $block($claude, CLAUDE_BLOCK);
+        if (null === $import || !preg_match('/^@(?:\.\/)?AGENTS\.md\s*$/m', $import)) {
+            $problems[] = problem('mate-guidance', 'CLAUDE.md', 'expected one balanced '.CLAUDE_BLOCK[0].' … '.CLAUDE_BLOCK[1].' block holding the line @AGENTS.md: without it, Mate takes a CLAUDE.md that names AGENTS.md as bridged and writes nothing');
+        }
+    }
+    $agents = $content('AGENTS.md');
+    if (null !== $agents && null === $block($agents, AGENTS_BLOCK)) {
+        $problems[] = problem('mate-guidance', 'AGENTS.md', 'expected one balanced '.AGENTS_BLOCK[0].' … '.AGENTS_BLOCK[1].' block: Mate refuses a missing, repeated or unbalanced one with a warning and still reports success');
+    }
+
+    return $problems;
+}
+
+/**
+ * Packagist's minified metadata (composer/2.0) as full versions: each entry repeats only what changed from the entry
+ * before it, and "__unset" removes a key.
+ *
+ * @param list<array<string, mixed>> $entries
+ * @return list<array<string, mixed>>
+ */
+function expandMinified(array $entries): array
+{
+    $current = [];
+    $versions = [];
+    foreach ($entries as $entry) {
+        foreach ($entry as $key => $value) {
+            if ('__unset' === $value) {
+                unset($current[$key]);
+            } else {
+                $current[$key] = $value;
+            }
+        }
+        $versions[] = $current;
+    }
+
+    return $versions;
+}
+
+/** The "X.Y." a line constraint such as "8.1.*" names, or null for a form this check does not read. */
+function linePrefix(string $constraint): ?string
+{
+    return preg_match('/^v?(\d+)\.(\d+)(?:\.\*)?$/', trim($constraint), $match) ? $match[1].'.'.$match[2].'.' : null;
+}
+
+/**
+ * What Flex's restriction covers on a line: the packages the newest stable symfony/symfony of that line replaces.
+ *
+ * @param list<array<string, mixed>> $versions
+ * @return ?list<string>
+ */
+function coveredPackages(array $versions, string $prefix): ?array
+{
+    $best = null;
+    foreach ($versions as $version) {
+        $number = ltrim((string) ($version['version'] ?? ''), 'v');
+        if (str_starts_with($number, $prefix) && preg_match('/^\d+\.\d+\.\d+$/', $number) && (null === $best || version_compare($number, $best[0], '>'))) {
+            $best = [$number, $version];
+        }
+    }
+
+    return null === $best ? null : array_map('strtolower', array_keys((array) ($best[1]['replace'] ?? [])));
+}
+
+/**
+ * Each locked package Flex's restriction covers, against the line.
+ *
+ * @param list<array<string, mixed>> $locked
+ * @param list<string> $covered
+ */
+function lineProblems(array $locked, array $covered, string $constraint, string $prefix): array
+{
+    $problems = [];
+    foreach ($locked as $package) {
+        $name = strtolower((string) ($package['name'] ?? ''));
+        $version = ltrim((string) ($package['version'] ?? ''), 'v');
+        if (in_array($name, $covered, true) && !str_starts_with($version, $prefix)) {
+            $problems[] = problem('off-line', $name, \sprintf('locked %s, outside extra.symfony.require "%s": symfony/symfony replaces it, so Flex\'s restriction covers it', (string) $package['version'], $constraint));
+        }
+    }
+
+    return $problems;
+}
+
+/** @param list<array{path: string, holds: string}> $edits */
+function editProblems(array $edits, callable $content): array
+{
+    $problems = [];
+    foreach ($edits as $edit) {
+        if (!str_contains((string) $content($edit['path']), $edit['holds'])) {
+            $problems[] = problem('edit', $edit['path'], 'does not hold the recorded edit: '.$edit['holds']);
+        }
+    }
+
+    return $problems;
+}
+
+/**
+ * The committed files of $repo's HEAD against a fresh install in $fresh: missing, differing, and the recorded local
+ * changes, which must differ and must be recipe files.
+ *
+ * @param list<array{path: string, reason: string}> $changes
+ */
+function treeProblems(string $repo, string $fresh, array $changes, string $scratch): array
+{
+    $problems = [];
+    $listed = array_column($changes, 'reason', 'path');
+    $files = listFiles($fresh);
+    foreach ($files as $file) {
+        [$status, $committed] = git($repo, 'rev-parse', '--verify', '--quiet', 'HEAD:'.$file);
+        if (0 !== $status) {
+            $problems[] = problem('missing', $file, 'a fresh install writes it, and the commit lacks it');
+            continue;
+        }
+        [, $installed] = git($repo, 'hash-object', '--path='.$file, '--', $fresh.'/'.$file);
+        $same = trim($committed) === trim($installed);
+        if (isset($listed[$file])) {
+            if ($same) {
+                $problems[] = problem('listed-unchanged', $file, 'listed in local_changes, but equal to a fresh install');
+            }
+            continue;
+        }
+        if (!$same) {
+            $copy = $scratch.'/committed/'.$file;
+            @mkdir(dirname($copy), 0777, true);
+            file_put_contents($copy, git($repo, 'show', 'HEAD:'.$file)[1]);
+            [, $diff] = run(['git', 'diff', '--no-index', '--no-color', '--', $copy, $fresh.'/'.$file], $scratch);
+            $problems[] = problem('differs', $file, implode("\n", array_slice(explode("\n", rtrim($diff)), 0, DIFF_LINES)));
+        }
+    }
+    foreach (array_diff(array_keys($listed), $files) as $file) {
+        $problems[] = problem('listed-not-recipe', (string) $file, 'listed in local_changes, but no recorded recipe installs it');
+    }
+
+    return $problems;
+}
+
+final class Phase
+{
+    /** @var list<array{kind: string, path: string, detail: string}> */
+    public array $problems = [];
+    /** @var array<string, mixed> */
+    public array $output = [];
+    public string $status = 'PASS';
+    public string $why = '';
+
+    public function __construct(public readonly string $name)
+    {
+    }
+
+    public function error(string $why): self
+    {
+        $this->status = 'ERROR';
+        $this->why = $why;
+
+        return $this;
+    }
+
+    public function skip(string $why): self
+    {
+        $this->status = 'SKIP';
+        $this->why = $why;
+
+        return $this;
+    }
+
+    public function add(array $problems): self
+    {
+        $this->problems = array_merge($this->problems, $problems);
+        if ([] !== $this->problems && 'PASS' === $this->status) {
+            $this->status = 'FAIL';
+        }
+
+        return $this;
+    }
+
+    public function line(): string
+    {
+        return match ($this->status) {
+            'PASS' => 'PASS '.$this->name,
+            'FAIL' => \sprintf('FAIL %s: %d problem(s)', $this->name, count($this->problems))
+                .implode('', array_map(static fn (array $p): string => \sprintf("\n  %s  %s: %s", $p['kind'], $p['path'], str_replace("\n", "\n      ", $p['detail'])), $this->problems)),
+            default => \sprintf('%s %s: %s', $this->status, $this->name, $this->why),
+        };
+    }
+}
+
+function check(string $root, string $tmp): array
+{
+    $phases = [];
+    $phases[] = $record = new Phase('record');
+    [$status, $head] = git($root, 'rev-parse', '--verify', 'HEAD^{commit}');
+    if (0 !== $status) {
+        $record->error('not a Git checkout with a commit: '.$root.' (in the runtime container, a linked worktree\'s Git directory is outside the workspace: use a plain clone)');
+
+        return $phases;
+    }
+    $head = trim($head);
+    [$status, $json] = git($root, 'show', $head.':'.RECORD);
+    $data = null;
+    if (0 !== $status) {
+        $record->add([problem('no-record', RECORD, 'no '.RECORD.' in HEAD (expected the install record at the app\'s root)')]);
+    } else {
+        try {
+            $data = json_decode($json, true, 512, JSON_THROW_ON_ERROR);
+        } catch (JsonException $error) {
+            $record->add([problem('record', RECORD, 'is not valid JSON: '.$error->getMessage())]);
+        }
+        if (null !== $data) {
+            $read = static function (string $file) use ($root, $head): mixed {
+                [$status, $text] = git($root, 'show', $head.':'.$file);
+
+                return 0 === $status ? json_decode($text, true) : null;
+            };
+            $record->add(recordProblems($data, $read('composer.json'), $read('composer.lock')));
+        }
+    }
+    $later = ['kit', 'install', 'recipes', 'setup', 'environment', 'mago'];
+    if ('PASS' !== $record->status) {
+        return [...$phases, ...array_map(static fn (string $name): Phase => (new Phase($name))->skip('needs record'), $later)];
+    }
+    $running = PHP_MAJOR_VERSION.'.'.PHP_MINOR_VERSION;
+    if ($running !== $data['runtime']['php']) {
+        $record->error(\sprintf('PHP %s runs this check, the app\'s runtime is %s: run it with %s bin/check-install', $running, $data['runtime']['php'], $data['runtime']['command']));
+
+        return [...$phases, ...array_map(static fn (string $name): Phase => (new Phase($name))->skip('needs record'), $later)];
+    }
+    ['address' => $address, 'tag' => $tag, 'commit' => $commit] = $data['kit'];
+
+    $phases[] = $line = new Phase('symfony-line');
+    $manifest = json_decode((string) git($root, 'show', $head.':composer.json')[1], true);
+    $lock = json_decode((string) git($root, 'show', $head.':composer.lock')[1], true);
+    $constraint = $manifest['extra']['symfony']['require'] ?? null;
+    if (!is_string($constraint)) {
+        $line->add([problem('symfony-line', 'composer.json', 'sets no extra.symfony.require: the app\'s Symfony line is not held')]);
+    } elseif (null === $prefix = linePrefix($constraint)) {
+        $line->add([problem('symfony-line', 'composer.json', \sprintf('extra.symfony.require "%s" is not a line such as "8.1.*"', $constraint))]);
+    } else {
+        $metadata = @file_get_contents(SYMFONY_METADATA, false, stream_context_create(['http' => ['timeout' => 60]]));
+        $entries = false === $metadata ? null : (json_decode($metadata, true)['packages']['symfony/symfony'] ?? null);
+        $covered = is_array($entries) ? coveredPackages(expandMinified($entries), $prefix) : null;
+        if (!is_array($entries)) {
+            $line->error('could not read '.SYMFONY_METADATA);
+        } elseif (null === $covered) {
+            $line->add([problem('symfony-line', 'composer.json', \sprintf('no stable symfony/symfony on the line "%s"', $constraint))]);
+        } else {
+            $line->add(lineProblems([...($lock['packages'] ?? []), ...($lock['packages-dev'] ?? [])], $covered, $constraint, $prefix));
+        }
+    }
+
+    $phases[] = $kit = new Phase('kit');
+    [$status, $refs, $err] = run(['git', 'ls-remote', $address, 'refs/tags/'.$tag, 'refs/tags/'.$tag.'^{}'], $tmp);
+    if (0 !== $status) {
+        $kit->error('git ls-remote failed: '.tail($err, 3));
+    } else {
+        $named = null;
+        foreach (explode("\n", trim($refs)) as $line) {
+            if (preg_match('/^([0-9a-f]{40})\s+refs\/tags\/(.+?)(\^\{\})?$/', $line, $match) && $match[2] === $tag) {
+                if (isset($match[3]) || null === $named) {
+                    $named = $match[1];
+                }
+            }
+        }
+        if (null === $named) {
+            $kit->add([problem('tag', $tag, 'not found at '.$address)]);
+        } elseif ($named !== $commit) {
+            $kit->add([problem('tag', $tag, \sprintf('names %s; the record says %s', $named, $commit))]);
+        }
+        $kitDir = $tmp.'/kit';
+        mkdir($kitDir);
+        git($kitDir, 'init', '--quiet');
+        [$status, , $err] = git($kitDir, 'fetch', '--quiet', '--depth=1', $address, $commit);
+        if (0 !== $status) {
+            $kit->error('could not fetch the kit at '.$commit.': '.tail($err, 3));
+        } else {
+            $kit->add(closureProblems($data['recipes'], static function (string $recipe) use ($kitDir): ?array {
+                [$status, $text] = git($kitDir, 'show', 'FETCH_HEAD:'.$recipe.'/manifest.json');
+                if (0 !== $status) {
+                    return null;
+                }
+                $manifest = json_decode($text, true);
+
+                return array_values(array_filter((array) ($manifest['dependencies']['recipe'] ?? []), 'is_string'));
+            }));
+        }
+    }
+
+    $phases[] = $install = new Phase('install');
+    $app = $tmp.'/app';
+    [$status, , $err] = run(['git', '-c', 'safe.directory=*', 'clone', '--quiet', '--no-checkout', $root, $app], $tmp);
+    if (0 !== $status || 0 !== git($app, 'checkout', '--quiet', '--detach', $head)[0]) {
+        $install->error('could not clone HEAD: '.tail($err, 3));
+    } else {
+        [$status, $out, $err] = run(['composer', 'install', '--no-interaction', '--no-progress'], $app);
+        $install->output['composer install'] = tail($out."\n".$err, 60);
+        if (0 !== $status) {
+            $install->error('composer install exited '.$status.': '.tail($err, 5));
+        }
+    }
+    if ('ERROR' !== $install->status) {
+        $install->add(statusProblems(git($app, 'status', '--porcelain=v1', '-z', '--untracked-files=all')[1], 'composer install'));
+        $files = $data['package_files'];
+        foreach ($files['committed'] as $path) {
+            if (0 !== git($app, 'ls-files', '--error-unmatch', '--', $path)[0]) {
+                $install->add([problem('not-tracked', $path, 'listed as committed, but not in HEAD')]);
+            }
+        }
+        foreach ($files['ignored'] as $entry) {
+            // what the package ignores need not exist: the vendor-link files appear only with a relocated vendor
+            $path = rtrim($entry, '/');
+            if (0 !== git($app, 'check-ignore', '--quiet', '--no-index', '--', $path)[0]) {
+                $install->add([problem('not-ignored', $entry, 'listed as ignored, but the app does not ignore it')]);
+            }
+            if ('' !== trim(git($app, 'ls-files', '--', $path)[1])) {
+                $install->add([problem('tracked', $entry, 'listed as ignored, but tracked')]);
+            }
+        }
+        $content = static fn (string $path): string => (string) @file_get_contents($app.'/'.$path);
+        $install->add(editProblems($files['edits'], $content));
+        $install->add(mateGuidanceProblems(static fn (string $path): ?string => is_file($app.'/'.$path) ? (string) file_get_contents($app.'/'.$path) : null));
+        $install->add(absolutePathProblems(
+            array_combine($files['committed'], array_map($content, $files['committed'])) ?: [],
+            [$app, (string) realpath($app), $root, (string) realpath($root), $tmp, (string) realpath($tmp), sys_get_temp_dir(), (string) getenv('HOME')],
+        ));
+    }
+    if ('ERROR' === $install->status) {
+        return [...$phases, ...array_map(static fn (string $name): Phase => (new Phase($name))->skip('needs install'), ['recipes', 'setup', 'environment', 'mago'])];
+    }
+
+    $phases[] = $recipes = new Phase('recipes');
+    $fresh = $tmp.'/fresh';
+    mkdir($fresh);
+    foreach ($data['recipes'] as $recipe) {
+        [$status, $out, $err] = run([PHP_BINARY, 'bin/console', 'ux:install', $recipe, '--kit='.$address.':'.$tag, '--destination='.$fresh, '--no-interaction'], $app);
+        if (0 !== $status) {
+            $recipes->error(\sprintf('ux:install %s exited %d: %s', $recipe, $status, tail($out."\n".$err, 5)));
+            break;
+        }
+    }
+    if ('ERROR' !== $recipes->status) {
+        $recipes->add(treeProblems($app, $fresh, $data['local_changes'], $tmp));
+    }
+
+    $phases[] = $setup = new Phase('setup');
+    [$status, $out, $err] = run(['vendor/bin/uxor', 'setup', '--format=json'], $app);
+    $result = json_decode($out, true);
+    $setup->output['uxor setup --format=json'] = is_array($result) ? $result : tail($out."\n".$err);
+    if (!is_array($result)) {
+        $setup->add([problem('setup', 'vendor/bin/uxor setup', \sprintf('exited %d without a JSON result: %s', $status, tail($err, 3)))]);
+    } else {
+        if (0 !== $status) {
+            $setup->add([problem('setup', 'vendor/bin/uxor setup', \sprintf('exited %d: %s', $status, (string) ($result['summary'] ?? '')))]);
+        }
+        $setup->add(setupPlanProblems($result, $data['package_files']['committed']));
+    }
+    $setup->add(statusProblems(git($app, 'status', '--porcelain=v1', '-z', '--untracked-files=all')[1], 'uxor setup'));
+
+    $phases[] = $environment = new Phase('environment');
+    [$status, $out, $err] = run(['vendor/bin/uxor', 'environment', '--format=json'], $app);
+    $result = json_decode($out, true);
+    $environment->output['uxor environment --format=json'] = is_array($result) ? $result : tail($out."\n".$err);
+    if (0 !== $status || !is_array($result) || 'completed' !== ($result['status'] ?? null)) {
+        $environment->add([problem('environment', 'vendor/bin/uxor environment', \sprintf('exited %d with status %s', $status, json_encode($result['status'] ?? null)))]);
+    }
+    $environment->add(statusProblems(git($app, 'status', '--porcelain=v1', '-z', '--untracked-files=all')[1], 'uxor environment'));
+
+    $phases[] = $mago = new Phase('mago');
+    [$status, $out, $err] = run(['vendor/bin/mago', '--version'], $app);
+    $mago->output['mago --version'] = trim($out."\n".$err);
+    if (0 !== $status) {
+        $mago->error('vendor/bin/mago --version exited '.$status.': '.tail($err, 3));
+    } else {
+        $mago->add(statusProblems(git($app, 'status', '--porcelain=v1', '-z', '--untracked-files=all')[1], 'mago'));
+    }
+
+    return $phases;
+}
+
+/** The checks' own logic on fixtures, offline: what each problem looks like, and that a clean case has none. */
+function selfTest(): int
+{
+    $failures = [];
+    $cases = 0;
+    $expect = static function (string $case, array $problems, array $kinds) use (&$failures, &$cases): void {
+        ++$cases;
+        $actual = array_map(static fn (array $p): string => $p['kind'].' '.$p['path'], $problems);
+        if ($actual !== $kinds) {
+            $failures[] = \sprintf("%s\n    expected %s\n    actual   %s", $case, json_encode($kinds), json_encode($actual));
+        }
+    };
+
+    $same = static function (string $case, mixed $actual, mixed $expected) use (&$failures, &$cases): void {
+        ++$cases;
+        if ($actual !== $expected) {
+            $failures[] = \sprintf("%s\n    expected %s\n    actual   %s", $case, json_encode($expected), json_encode($actual));
+        }
+    };
+
+    $record = [
+        'schema' => 1,
+        'kit' => ['address' => 'https://github.com/xormania/uxor', 'tag' => '0.3.5', 'commit' => str_repeat('a', 40)],
+        'package' => ['name' => 'xormania/uxor', 'version' => '0.3.5'],
+        'recipes' => ['button', 'card'],
+        'runtime' => ['command' => 'docker compose run --rm --no-deps --entrypoint php php', 'php' => '8.5'],
+        'package_files' => [
+            'committed' => ['AGENTS.md', 'CLAUDE.md', 'mate/AGENT_INSTRUCTIONS.md', 'mate/extensions.php', 'mate/config.php'],
+            'ignored' => ['.uxor/'],
+            'edits' => [['path' => 'mate/config.php', 'holds' => "->set('mate.php_version', null)", 'reason' => 'every runtime']],
+            'notes' => [],
+        ],
+        'local_changes' => [],
+    ];
+    $manifest = ['require-dev' => ['xormania/uxor' => '^0.3.5']];
+    $lock = ['packages' => [], 'packages-dev' => [['name' => 'xormania/uxor', 'version' => '0.3.5']]];
+    $expect('a complete record', recordProblems($record, $manifest, $lock), []);
+    $expect('no record', recordProblems(null, $manifest, $lock), ['record '.RECORD]);
+    $short = $record;
+    $short['kit']['commit'] = 'abc';
+    $expect('a short commit', recordProblems($short, $manifest, $lock), ['record '.RECORD.' kit.commit']);
+    $moved = $record;
+    $moved['package']['version'] = '0.3.4';
+    $expect('a package version other than the tag and the lock', recordProblems($moved, $manifest, $lock), ['record '.RECORD.' package.version', 'record '.RECORD.' package.version']);
+    $expect('the package outside require-dev', recordProblems($record, ['require' => ['xormania/uxor' => '^0.3.5']], $lock), ['record '.RECORD.' package.name']);
+    $twice = $record;
+    $twice['recipes'][] = 'button';
+    $expect('a recipe listed twice', recordProblems($twice, $manifest, $lock), ['record '.RECORD.' recipes']);
+    $both = $record;
+    $both['package_files']['ignored'][] = 'AGENTS.md';
+    $expect('a file committed and ignored', recordProblems($both, $manifest, $lock), ['record '.RECORD.' package_files']);
+    $stray = $record;
+    $stray['package_files']['edits'][0]['path'] = 'mago.toml';
+    $expect('an edit to a file not listed as committed', recordProblems($stray, $manifest, $lock), ['record '.RECORD.' package_files.edits']);
+    $unlisted = $record;
+    $unlisted['package_files']['committed'] = ['AGENTS.md', 'mate/AGENT_INSTRUCTIONS.md', 'mate/extensions.php', 'mate/config.php'];
+    $unlisted['package_files']['ignored'][] = 'CLAUDE.md';
+    $expect('Mate\'s CLAUDE.md ignored instead of committed', recordProblems($unlisted, $manifest, $lock), ['record '.RECORD.' package_files.committed']);
+    $outside = $record;
+    $outside['package_files']['ignored'][] = '/home/me/.uxor';
+    $expect('an absolute path in the lists', recordProblems($outside, $manifest, $lock), ['record '.RECORD.' package_files.ignored']);
+
+    $deps = static fn (string $r): ?array => ['a' => [], 'b' => ['a'], 'c' => ['b'], 'd' => ['x']][$r] ?? null;
+    $expect('a closed list in order', closureProblems(['a', 'b', 'c'], $deps), []);
+    $expect('a recipe before its dependency', closureProblems(['b', 'a', 'c'], $deps), ['order b']);
+    $expect('an unrecorded dependency', closureProblems(['a', 'c'], $deps), ['unrecorded-dependency b']);
+    $expect('a recipe the kit lacks', closureProblems(['a', 'zz'], $deps), ['unknown-recipe zz']);
+    $expect('an unrecorded dependency the kit lacks', closureProblems(['d'], $deps), ['unrecorded-dependency x', 'unknown-recipe x']);
+
+    $expect('a clean status', statusProblems('', 'composer install'), []);
+    $expect('an untracked and a changed file', statusProblems("?? mate/new.php\0 M AGENTS.md\0", 'composer install'), ['untracked mate/new.php', 'changed AGENTS.md']);
+    $expect('a rename', statusProblems("R  b.txt\0a.txt\0?? c\0", 'x'), ['changed b.txt', 'untracked c']);
+
+    $expect('no absolute path', absolutePathProblems(['mago.toml' => "extends = \".uxor/mago/config.toml\"\n"], ['/tmp/run', '/app']), []);
+    $expect('the run\'s directory', absolutePathProblems(['a.json' => '{"root": "/tmp/run/app"}'], ['/tmp/run']), ['absolute-path a.json']);
+    $expect('the workspace', absolutePathProblems(['b' => "path=/app\n"], ['/app']), ['absolute-path b']);
+    $expect('a longer name that starts the same', absolutePathProblems(['c' => '/tmp/runner and symfony/app'], ['/tmp/run', '/app']), []);
+
+    $plan = ['changes' => [], 'data' => ['files' => [['path' => 'mago.toml', 'action' => 'preserve'], ['path' => '.uxor/mcp.json', 'action' => 'create']]]];
+    $expect('a preview that creates only an ignored file', setupPlanProblems($plan, ['mago.toml']), []);
+    $plan['data']['files'][] = ['path' => '.uxor/setup-ownership.json', 'action' => 'update'];
+    $expect('a preview that updates a committed file', setupPlanProblems($plan, ['mago.toml', '.uxor/setup-ownership.json']), ['setup-plans .uxor/setup-ownership.json']);
+    $expect('a setup that changed a file', setupPlanProblems(['changes' => [['path' => 'mago.toml', 'action' => 'update']]], []), ['setup-changed mago.toml']);
+
+    $guidance = [
+        'AGENTS.md' => "# App\n\n<!-- BEGIN AI_MATE_INSTRUCTIONS -->\nAI Mate: …\n<!-- END AI_MATE_INSTRUCTIONS -->\n",
+        'CLAUDE.md' => "# CLAUDE.md\n\n<!-- BEGIN AI_MATE_AGENTS_IMPORT -->\n@AGENTS.md\n<!-- END AI_MATE_AGENTS_IMPORT -->\n",
+        'mate/AGENT_INSTRUCTIONS.md' => "## Tools\n",
+        'mate/extensions.php' => "<?php return [];\n",
+    ];
+    $with = static fn (array $changes): callable => static fn (string $path): ?string => array_key_exists($path, $changes) ? $changes[$path] : ($guidance[$path] ?? null);
+    $expect('Mate\'s blocks as discovery keeps them', mateGuidanceProblems($with([])), []);
+    $expect('a CLAUDE.md that only names AGENTS.md', mateGuidanceProblems($with(['CLAUDE.md' => "Read AGENTS.md first.\n"])), ['mate-guidance CLAUDE.md']);
+    $expect('an import block without the import', mateGuidanceProblems($with(['CLAUDE.md' => "<!-- BEGIN AI_MATE_AGENTS_IMPORT -->\nsee AGENTS.md\n<!-- END AI_MATE_AGENTS_IMPORT -->\n"])), ['mate-guidance CLAUDE.md']);
+    $expect('an AGENTS.md block without its end', mateGuidanceProblems($with(['AGENTS.md' => "<!-- BEGIN AI_MATE_INSTRUCTIONS -->\nAI Mate\n"])), ['mate-guidance AGENTS.md']);
+    $expect('an AGENTS.md block twice', mateGuidanceProblems($with(['AGENTS.md' => str_repeat("<!-- BEGIN AI_MATE_INSTRUCTIONS -->\nx\n<!-- END AI_MATE_INSTRUCTIONS -->\n", 2)])), ['mate-guidance AGENTS.md']);
+    $expect('the instructions missing', mateGuidanceProblems($with(['mate/AGENT_INSTRUCTIONS.md' => null])), ['mate-guidance mate/AGENT_INSTRUCTIONS.md']);
+
+    $minified = expandMinified([
+        ['name' => 'symfony/symfony', 'version' => 'v8.2.0', 'replace' => ['symfony/mime' => 'self.version'], 'extra' => 'x'],
+        ['version' => 'v8.1.13', 'replace' => ['symfony/mime' => 'self.version', 'symfony/Stopwatch' => 'self.version']],
+        ['version' => 'v8.1.12', 'extra' => '__unset'],
+        ['version' => '8.1.x-dev'],
+    ]);
+    $same('minified metadata expanded', [$minified[2]['name'], array_key_exists('extra', $minified[2]), array_keys($minified[2]['replace'])], ['symfony/symfony', false, ['symfony/mime', 'symfony/Stopwatch']]);
+    $same('the newest stable of the line', coveredPackages($minified, '8.1.'), ['symfony/mime', 'symfony/stopwatch']);
+    $same('a line with no release', coveredPackages($minified, '8.3.'), null);
+    $same('a line constraint', [linePrefix('8.1.*'), linePrefix('8.1'), linePrefix('^8.1'), linePrefix('>=8.1')], ['8.1.', '8.1.', null, null]);
+    $locked = [
+        ['name' => 'symfony/mime', 'version' => 'v8.2.0'], ['name' => 'symfony/console', 'version' => 'v8.1.12'],
+        ['name' => 'symfony/service-contracts', 'version' => 'v3.8.1'], ['name' => 'symfony/stopwatch', 'version' => 'v8.2.0'],
+    ];
+    $expect('components off the line, and one not covered', lineProblems($locked, ['symfony/mime', 'symfony/console', 'symfony/stopwatch'], '8.1.*', '8.1.'), ['off-line symfony/mime', 'off-line symfony/stopwatch']);
+    $expect('every component on the line', lineProblems([['name' => 'symfony/mime', 'version' => 'v8.1.12']], ['symfony/mime'], '8.1.*', '8.1.'), []);
+
+    $expect('the edit held', editProblems([['path' => 'm', 'holds' => 'null']], static fn (): string => "->set('x', null)"), []);
+    $expect('the edit lost', editProblems([['path' => 'm', 'holds' => 'null']], static fn (): string => "->set('x', '8.4')"), ['edit m']);
+
+    $tmp = sys_get_temp_dir().'/uxor-install-check-self-'.bin2hex(random_bytes(6));
+    mkdir($tmp.'/repo', 0777, true);
+    mkdir($tmp.'/fresh/templates', 0777, true);
+    try {
+        $repo = $tmp.'/repo';
+        foreach (['same.twig' => "same\n", 'differs.twig' => "committed\n", 'changed.twig' => "app's own\n", 'unchanged.twig' => "fresh\n"] as $file => $text) {
+            @mkdir(dirname($repo.'/templates/'.$file), 0777, true);
+            file_put_contents($repo.'/templates/'.$file, $text);
+        }
+        git($repo, 'init', '--quiet');
+        git($repo, 'add', '.');
+        git($repo, '-c', 'user.name=check', '-c', 'user.email=check@example.invalid', 'commit', '--quiet', '--no-verify', '-m', 'fixture');
+        foreach (['same.twig' => "same\n", 'differs.twig' => "fresh\n", 'missing.twig' => "fresh\n", 'changed.twig' => "fresh\n", 'unchanged.twig' => "fresh\n"] as $file => $text) {
+            file_put_contents($tmp.'/fresh/templates/'.$file, $text);
+        }
+        $changes = [
+            ['path' => 'templates/changed.twig', 'reason' => 'the app changed it'],
+            ['path' => 'templates/unchanged.twig', 'reason' => 'listed, but equal'],
+            ['path' => 'templates/own.twig', 'reason' => 'no recipe installs it'],
+        ];
+        $expect('a fresh install against the commit', treeProblems($repo, $tmp.'/fresh', $changes, $tmp),
+            ['differs templates/differs.twig', 'missing templates/missing.twig', 'listed-unchanged templates/unchanged.twig', 'listed-not-recipe templates/own.twig']);
+        $expect('recorded changes that still differ', treeProblems($repo, $tmp.'/fresh', [
+            ['path' => 'templates/differs.twig', 'reason' => 'r'], ['path' => 'templates/changed.twig', 'reason' => 'r'],
+        ], $tmp), ['missing templates/missing.twig']);
+    } finally {
+        removeTree($tmp);
+    }
+
+    foreach ($failures as $failure) {
+        echo 'FAIL self-test: ', $failure, "\n";
+    }
+    echo [] === $failures ? \sprintf("PASS self-test: %d cases\n", $cases) : \sprintf("self-test: %d of %d cases failed\n", count($failures), $cases);
+
+    return [] === $failures ? 0 : 1;
+}
+
+$options = getopt('', ['report:', 'keep', 'self-test']);
+if (isset($options['self-test'])) {
+    exit(selfTest());
+}
+$root = dirname(__DIR__);
+$tmp = sys_get_temp_dir().'/uxor-install-check-'.bin2hex(random_bytes(6));
+mkdir($tmp, 0700);
+try {
+    $phases = check($root, $tmp);
+} finally {
+    if (isset($options['keep'])) {
+        echo 'Kept: ', $tmp, "\n";
+    } else {
+        removeTree($tmp);
+    }
+}
+foreach ($phases as $phase) {
+    echo $phase->line(), "\n";
+}
+$statuses = array_map(static fn (Phase $phase): string => $phase->status, $phases);
+$problems = array_sum(array_map(static fn (Phase $phase): int => count($phase->problems), $phases));
+if (in_array('ERROR', $statuses, true)) {
+    $first = array_values(array_filter($phases, static fn (Phase $phase): bool => 'ERROR' === $phase->status))[0];
+    echo 'install check: could not run (', $first->name, ")\n";
+    $exit = 2;
+} elseif (in_array('FAIL', $statuses, true)) {
+    echo 'install check: failed (', $problems, " problems)\n";
+    $exit = 1;
+} else {
+    echo "install check: passed\n";
+    $exit = 0;
+}
+if (isset($options['report']) && is_string($options['report'])) {
+    file_put_contents($options['report'], json_encode(['phases' => array_map(static fn (Phase $phase): array => [
+        'name' => $phase->name, 'status' => $phase->status, 'why' => $phase->why, 'problems' => $phase->problems, 'output' => $phase->output,
+    ], $phases)], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)."\n");
+}
+exit($exit);

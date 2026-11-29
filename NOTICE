@@ -1,0 +1,24 @@
+The UXor demo app includes files copied from UXor (https://github.com/xormania/uxor) at tag 0.3.5:
+the recipes that uxor-install.json lists, installed with `php bin/console ux:install`.
+    Copyright (c) 2026 xor
+
+Those files carry the attribution UXor's NOTICE gives for them:
+
+Symfony UX (https://github.com/symfony/ux), src/Toolkit/kits/flowbite-4
+    Copyright (c) 2025-present Fabien Potencier
+    Some recipes started as copies of its files.
+
+Symfony UX (https://github.com/symfony/ux), src/Toolkit/kits/shadcn
+    Copyright (c) 2025-present Fabien Potencier
+    calendar is derived from its recipe of the same name (not copied).
+
+shadcn/ui (https://github.com/shadcn-ui/ui)
+    Copyright (c) 2023 shadcn
+    The design the Symfony UX Toolkit shadcn kit ports, which calendar follows.
+
+Flowbite (https://github.com/themesberg/flowbite)
+    Copyright (c) 2023 Bergside Inc.
+    Design tokens, class names and markup patterns of the Flowbite components, and the Flowbite icons under
+    assets/icons/flowbite/, which `php bin/console ux:icons:lock` saved.
+
+All are distributed under the MIT License; its text is in LICENSE.

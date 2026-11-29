@@ -1,0 +1,14 @@
+# No toolbar, as UXor's test host has none: pages render as the reference screenshots and the static tour show them,
+# with real sessions. Profiles are collected only when PROFILER_COLLECT=1 (in .env.dev.local): each request then
+# leaves one for /_profiler and Mate's profiler tools, as UXor's test host does (demo/config/packages/framework.yaml).
+when@dev:
+    web_profiler:
+        toolbar: false
+
+    framework:
+        profiler: { collect: '%env(bool:default::PROFILER_COLLECT)%' }
+
+when@test:
+    framework:
+        profiler:
+            collect: false

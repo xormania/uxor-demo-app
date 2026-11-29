@@ -1,0 +1,7 @@
+@import 'tailwindcss';
+
+/* Downloaded by importmap:require */
+@import '../vendor/flowbite/dist/flowbite.min.css';
+
+/* UXor's color roles, light and dark, from the `theme` recipe */
+@import './uxor.css';

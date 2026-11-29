@@ -1,0 +1,26 @@
+{%- props
+    ## int|string The status code shown above the title.
+    status = 404,
+    ## string The title, the page's `h1`.
+    title = 'Page not found',
+    ## string The explanation under the title.
+    message = 'Sorry, we can’t find the page you’re looking for. It may have moved or never existed.',
+    ## string|null The link of the main action. A URL other than relative, http(s), mailto or tel renders `#`.
+    homeHref = '/',
+    ## string The label of the main action.
+    homeLabel = 'Back to the homepage'
+-%}
+{#- the attributes given, in any case: no `on…` handler, `srcset` or `ping`; `href` and `formaction` through the link policy, `src` through the image policy -#}
+{%- set attributes = attributes.without(...attributes.all|keys).defaults(attributes.all|filter((value, name) => not ((name ~ '')|trim("\x00..\x20", 'left')|lower matches '/^(?:on|(?:srcset|ping)$)/'))|map((value, name) => (name ~ '')|trim("\x00..\x20", 'left')|lower not in ['href', 'formaction', 'src'] or value is null or value is same as(false) or value is same as(true) ? value : ((value ~ '')|replace({"\t": '', "\n": '', "\r": ''})|trim("\x00..\x20", 'left') matches ((name ~ '')|trim("\x00..\x20", 'left')|lower == 'src' ? '/^(?:https?:|(?![a-z][a-z0-9+.-]*:))/i' : '/^(?:(?:https?|mailto|tel):|(?![a-z][a-z0-9+.-]*:))/i') ? value ~ '' : ((name ~ '')|trim("\x00..\x20", 'left')|lower == 'src' ? null : '#')))) -%}
+{#- a link prop keeps a relative, http(s), mailto or tel URL, read as browsers read it (case, leading spaces and C0 controls, tabs and newlines anywhere); any other renders "#" -#}
+{%- set _home_href = (homeHref ~ '')|replace({"\t": '', "\n": '', "\r": ''})|trim("\x00..\x20", 'left') matches '/^(?:(?:https?|mailto|tel):|(?![a-z][a-z0-9+.-]*:))/i' ? homeHref ~ '' : '#' -%}
+<div {{ attributes.defaults({class: 'mx-auto max-w-md text-center'|tailwind_classes}) }}>
+    <p class="text-sm font-semibold text-fg-brand">{{ status }}</p>
+    <h1 class="mt-2 text-3xl font-semibold tracking-tight text-heading">{{ title }}</h1>
+    <p class="mt-4 text-body">{{ message }}</p>
+    <div class="mt-8 flex flex-wrap items-center justify-center gap-3">
+        {%- if homeHref %}<twig:Button as="a" href="{{ _home_href }}">{{ homeLabel }}</twig:Button>{% endif -%}
+        {##- More actions next to the main one, e.g. a link to support. -#}
+        {%- block actions %}{% endblock -%}
+    </div>
+</div>
