@@ -35,3 +35,8 @@
 /phpunit.xml
 /.phpunit.cache/
 ###< phpunit/phpunit ###
+
+# The browser tests' npm packages and what Playwright writes
+/node_modules/
+/test-results/
+/playwright-report/
