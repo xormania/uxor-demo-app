@@ -157,8 +157,10 @@ docker compose run --rm --no-deps --entrypoint php php bin/check-install
 
 It also runs the package's own tools in the clone, each of which must write nothing that is not ignored:
 - `uxor setup`, as a preview, must change no committed file;
-- `uxor environment`'s report must show each capability the record lists. No probe is run, so nothing is executed
-  to prove that a capability works.
+- `uxor environment`'s report must show each capability the record lists. The exception is a capability the record's
+  `unverified` names with its reason, which becomes a note; today that is `browser`, because the package's ownership
+  receipt does not record `.uxor/browser.mjs`. No probe is run, so nothing is executed to prove that a capability
+  works.
 - Mago runs natively, through the steps of CI's Mago check: the formatter's check, the lint and the analysis.
 
 It exits 0 when every phase passes, 1 when one fails, and 2 when a phase could not run, which is neither a pass nor a
@@ -200,8 +202,9 @@ The build runs in the app's own runtime image, in the development environment wi
 1. It compiles the stylesheet and the assets.
 2. It exports the pages under the base path `/uxor-demo-app`.
 3. It checks that every page, link and asset of the export resolves.
-4. It deploys, then checks that each of the nine deployed pages answers with the tour's notice, and that the index's
-   stylesheet answers as CSS.
+4. It deploys, then checks that each of the nine deployed pages answers 200 with the tour's notice, and that each
+   stylesheet the index names answers 200 as CSS. Pages can take a moment to serve a new deployment, so the check is
+   tried again for about two minutes.
 
 To build the same tour locally, into `../tour/site`, outside the app:
 
