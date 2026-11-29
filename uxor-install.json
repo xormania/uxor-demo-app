@@ -135,5 +135,8 @@
             ".mcp.json and .codex/config.toml are written only by `vendor/bin/uxor setup --client=<client> --apply`, which the app never applies; they hold this machine's paths"
         ]
     },
+    "unverified": {
+        "browser": "the package's ownership receipt does not record .uxor/browser.mjs"
+    },
     "local_changes": []
 }

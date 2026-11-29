@@ -17,9 +17,10 @@ declare(strict_types=1);
  *   can leave a component on a later line, with no message.
  * - The committed recipe files equal a fresh `ux:install` of the recorded recipes at the recorded revision, into a
  *   temporary directory.
- * - The package's own tools run and write nothing that is not ignored: `uxor setup` (a preview), `uxor environment`, and
- *   Mago, natively, through the steps of CI's Mago check: each scope selects files, then the formatter's check, the
- *   lint and the analysis pass.
+ * - The package's own tools run and write nothing that is not ignored. `uxor setup`, as a preview (setup-preview), would
+ *   change no committed file. `uxor environment` shows each capability whose file the record lists: no probe is run,
+ *   so nothing is executed to prove a capability works, and the phase says so. Mago runs natively, through the steps of
+ *   CI's Mago check: each scope selects files, then the formatter's check, the lint and the analysis pass.
  *
  * It runs in the app's runtime, where every file an install generates is generated:
  *
@@ -393,6 +394,18 @@ function recordProblems(mixed $record, mixed $manifest, mixed $lock): array
             }
         }
     }
+    $unverified = $record['unverified'] ?? [];
+    if (!is_array($unverified)) {
+        $add('unverified', 'expected {"<capability>": "<why the report cannot verify it>"}');
+    } else {
+        foreach ($unverified as $name => $reason) {
+            if (!isset(CAPABILITIES[$name])) {
+                $add('unverified', \sprintf('%s is not a capability the environment phase judges (%s)', json_encode($name), implode(', ', array_keys(CAPABILITIES))));
+            } elseif (!is_string($reason) || '' === trim($reason)) {
+                $add('unverified', $name.' has no reason');
+            }
+        }
+    }
 
     return $problems;
 }
@@ -673,6 +686,8 @@ final class Phase
     public array $output = [];
     public string $status = 'PASS';
     public string $why = '';
+    /** @var list<string> what a reader of the line must know: what the phase did not prove */
+    public array $notes = [];
 
     public function __construct(public readonly string $name)
     {
@@ -706,12 +721,12 @@ final class Phase
 
     public function line(): string
     {
-        return match ($this->status) {
+        return (match ($this->status) {
             'PASS' => 'PASS '.$this->name,
             'FAIL' => \sprintf('FAIL %s: %d problem(s)', $this->name, count($this->problems))
                 .implode('', array_map(static fn (array $p): string => \sprintf("\n  %s  %s: %s", $p['kind'], $p['path'], str_replace("\n", "\n      ", $p['detail'])), $this->problems)),
             default => \sprintf('%s %s: %s', $this->status, $this->name, $this->why),
-        };
+        }).implode('', array_map(static fn (string $note): string => "\n  note: ".$note, $this->notes));
     }
 }
 
@@ -759,7 +774,7 @@ function magoPhase(string $app, array $mago, string $home, int $bound = 300): Ph
         }
         if (0 !== $status) {
             $kind = 'mago-'.$step[0];
-            $files = reportedFiles($app, $out."\n".$err);
+            $files = 'format' === $step[0] ? reportedFiles($app, $out."\n".$err) : issueFiles($app, $out."\n".$err);
             $detail = \sprintf('%s exited %d', $name, $status);
             if ([] === $files && 'format' === $step[0]) {
                 // the formatter's check gives only a count: its preview, which writes nothing, names the files
@@ -777,6 +792,87 @@ function magoPhase(string $app, array $mago, string $home, int $bound = 300): Ph
     }
 
     return $phase;
+}
+
+/**
+ * The files of the app that a lint or analysis output names in its error-level issues. Mago writes each issue as a
+ * block that opens with its level (`error[code]:`, `warning[code]:`) and names its file in a `┌─ file:line:col` line,
+ * and a step fails on its errors, so the files of its warnings are not named. With no error-level block (a fail level
+ * set lower), every file the output names.
+ *
+ * @return list<string>
+ */
+function issueFiles(string $app, string $output): array
+{
+    $output = (string) preg_replace('/\e\[[0-9;]*[A-Za-z]/', '', $output);
+    $blocks = preg_split('/^(?=(?:error|warning|help|note|info)(?:\[[^\]\n]*\])?:)/m', $output) ?: [];
+    $errors = array_filter($blocks, static fn (string $block): bool => 1 === preg_match('/^error(?:\[[^\]\n]*\])?:/', $block));
+
+    return reportedFiles($app, [] === $errors ? $output : implode("\n", $errors));
+}
+
+/**
+ * Each capability the package's environment report names (0.3.5), the file of the install record that says the app has
+ * it, and the fields of the report that must then be true. maker has no such file, so it is not judged.
+ */
+const CAPABILITIES = [
+    'mate' => ['mate/config.php', ['installed', 'configured']],
+    'mago' => ['mago.toml', ['configured']],
+    'serena' => ['.uxor/mcp.json', ['configured']],
+    'browser' => ['.uxor/browser.mjs', ['configured']],
+    'profiler' => ['config/packages/web_profiler.yaml', ['installed', 'configured']],
+    'debug' => ['config/packages/debug.yaml', ['installed', 'compatible']],
+    'monolog' => ['config/packages/monolog.yaml.uxor.php', ['installed']],
+];
+
+/**
+ * The environment report against the install record: each capability whose file the record lists must be reported
+ * true in each of its fields. A false fails; so does a null, unless the record's `unverified` names the capability, with
+ * the reason the report cannot verify it, which becomes a note. A capability `unverified` names that the report shows
+ * verified fails too, so that the name goes once its reason does.
+ *
+ * @param array<string, mixed> $report the report's data
+ * @param list<string> $recorded the files the install record lists, committed and ignored
+ * @param array<string, string> $unverified the record's `unverified`
+ * @return array{list<array{kind: string, path: string, detail: string}>, list<string>} [problems, notes]
+ */
+function environmentProblems(array $report, array $recorded, array $unverified): array
+{
+    [$problems, $notes] = [[], []];
+    if (true !== ($report['project_code_executed'] ?? null) || [] === ($report['probes'] ?? [])) {
+        $notes[] = 'no probe was run (uxor environment without --probe), so nothing was executed to prove a capability works: the report reads the capabilities from files and packages';
+    }
+    $capabilities = (array) ($report['capabilities'] ?? []);
+    foreach (CAPABILITIES as $name => [$file, $fields]) {
+        if (!in_array($file, $recorded, true)) {
+            $notes[] = $name.': not judged, the install record lists no '.$file;
+            continue;
+        }
+        $reported = $capabilities[$name] ?? null;
+        if (!is_array($reported)) {
+            $problems[] = problem('capability', $name, 'the install record lists '.$file.', and the report does not name '.$name);
+            continue;
+        }
+        $verified = true;
+        foreach ($fields as $field) {
+            $value = $reported[$field] ?? null;
+            if (true === $value) {
+                continue;
+            }
+            $verified = false;
+            if (null === $value && isset($unverified[$name])) {
+                $notes[] = \sprintf('%s: %s not verified by the report; %s', $name, $field, $unverified[$name]);
+                continue;
+            }
+            $problems[] = problem('capability', $name, \sprintf('the install record lists %s, and the report shows %s %s', $file, $field, json_encode($value)));
+        }
+        if ($verified && isset($unverified[$name])) {
+            $problems[] = problem('record-unverified', $name, RECORD.' names it unverified, and the report verifies it: remove it from "unverified"');
+        }
+    }
+    $notes[] = 'maker: not judged, the install record lists no file for it';
+
+    return [$problems, $notes];
 }
 
 /** @return list<string> the files of the app that a tool's output names, in order, once each */
@@ -834,7 +930,7 @@ function check(string $root, string $tmp): array
             $record->add(recordProblems($data, $read('composer.json'), $read('composer.lock')));
         }
     }
-    $later = ['kit', 'install', 'recipes', 'setup', 'environment', 'mago'];
+    $later = ['kit', 'install', 'recipes', 'setup-preview', 'environment', 'mago'];
     if ('PASS' !== $record->status) {
         return [...$phases, ...array_map(static fn (string $name): Phase => (new Phase($name))->skip('needs record'), $later)];
     }
@@ -943,7 +1039,7 @@ function check(string $root, string $tmp): array
         ));
     }
     if ('ERROR' === $install->status) {
-        return [...$phases, ...array_map(static fn (string $name): Phase => (new Phase($name))->skip('needs install'), ['recipes', 'setup', 'environment', 'mago'])];
+        return [...$phases, ...array_map(static fn (string $name): Phase => (new Phase($name))->skip('needs install'), ['recipes', 'setup-preview', 'environment', 'mago'])];
     }
 
     $phases[] = $recipes = new Phase('recipes');
@@ -960,7 +1056,7 @@ function check(string $root, string $tmp): array
         $recipes->add(treeProblems($app, $fresh, $data['local_changes'], $tmp));
     }
 
-    $phases[] = $setup = new Phase('setup');
+    $phases[] = $setup = new Phase('setup-preview');
     [$status, $out, $err] = run(['vendor/bin/uxor', 'setup', '--format=json'], $app);
     $result = json_decode($out, true);
     $setup->output['uxor setup --format=json'] = is_array($result) ? $result : tail($out."\n".$err);
@@ -980,6 +1076,11 @@ function check(string $root, string $tmp): array
     $environment->output['uxor environment --format=json'] = is_array($result) ? $result : tail($out."\n".$err);
     if (0 !== $status || !is_array($result) || 'completed' !== ($result['status'] ?? null)) {
         $environment->add([problem('environment', 'vendor/bin/uxor environment', \sprintf('exited %d with status %s', $status, json_encode($result['status'] ?? null)))]);
+    }
+    if (is_array($result['data'] ?? null)) {
+        [$problems, $notes] = environmentProblems($result['data'], [...$data['package_files']['committed'], ...$data['package_files']['ignored']], (array) ($data['unverified'] ?? []));
+        $environment->add($problems);
+        $environment->notes = $notes;
     }
     $environment->add(statusProblems(git($app, 'status', '--porcelain=v1', '-z', '--untracked-files=all')[1], 'uxor environment'));
 
@@ -1045,6 +1146,15 @@ function selfTest(): int
     $stray = $record;
     $stray['package_files']['edits'][0]['path'] = 'mago.toml';
     $expect('an edit to a file not listed as committed', recordProblems($stray, $manifest, $lock), ['record '.RECORD.' package_files.edits']);
+    $named = $record;
+    $named['unverified'] = ['browser' => 'the package\'s ownership receipt does not record .uxor/browser.mjs'];
+    $expect('an unverified capability with its reason', recordProblems($named, $manifest, $lock), []);
+    $named['unverified'] = ['nothing' => 'a reason'];
+    $expect('an unverified name that is no capability the phase judges', recordProblems($named, $manifest, $lock), ['record '.RECORD.' unverified']);
+    $named['unverified'] = ['browser' => ' '];
+    $expect('an unverified capability without its reason', recordProblems($named, $manifest, $lock), ['record '.RECORD.' unverified']);
+    $named['unverified'] = 'browser';
+    $expect('an unverified that is not an object', recordProblems($named, $manifest, $lock), ['record '.RECORD.' unverified']);
     $unlisted = $record;
     $unlisted['package_files']['committed'] = ['AGENTS.md', 'mate/AGENT_INSTRUCTIONS.md', 'mate/extensions.php', 'mate/config.php'];
     $unlisted['package_files']['ignored'][] = 'CLAUDE.md';
@@ -1127,6 +1237,47 @@ function selfTest(): int
         }
     }
 
+    // the environment phase: each capability whose file the record lists, as the report shows it
+    $recorded = ['mate/config.php', 'mago.toml', '.uxor/mcp.json', '.uxor/browser.mjs', 'config/packages/web_profiler.yaml', 'config/packages/debug.yaml', 'config/packages/monolog.yaml.uxor.php'];
+    $shown = ['project_code_executed' => false, 'probes' => [], 'capabilities' => [
+        'mate' => ['installed' => true, 'configured' => true, 'observed' => 'not_probed'],
+        'maker' => ['installed' => true, 'compatible' => true, 'configured' => true, 'observed' => 'not_probed'],
+        'mago' => ['installed' => null, 'configured' => true, 'observed' => 'not_probed'],
+        'serena' => ['installed' => null, 'configured' => true, 'observed' => 'not_probed'],
+        'profiler' => ['installed' => true, 'configured' => true, 'observed' => 'not_probed'],
+        'debug' => ['installed' => true, 'compatible' => true, 'observed' => 'not_probed'],
+        'browser' => ['configured' => true, 'observed' => 'not_probed'],
+        'monolog' => ['installed' => true, 'observed' => 'not_probed'],
+    ]];
+    $environment = static function (array $fields, array $unverified = [], ?array $files = null, array $report = []) use ($shown, $recorded): array {
+        $report += $shown;
+        foreach ($fields as $path => $value) {
+            [$name, $field] = explode('.', $path);
+            if ('' === $field) {
+                unset($report['capabilities'][$name]);
+            } else {
+                $report['capabilities'][$name][$field] = $value;
+            }
+        }
+        [$problems, $notes] = environmentProblems($report, $files ?? $recorded, $unverified);
+
+        return [array_map(static fn (array $p): string => $p['kind'].' '.$p['path'], $problems), $notes];
+    };
+    $receipt = ['browser' => 'the package\'s ownership receipt does not record .uxor/browser.mjs'];
+    $noProbe = 'no probe was run (uxor environment without --probe), so nothing was executed to prove a capability works: the report reads the capabilities from files and packages';
+    $maker = 'maker: not judged, the install record lists no file for it';
+    $same('environment: every capability the record names, shown true, passes, with the note that no probe ran', $environment([]), [[], [$noProbe, $maker]]);
+    $same('environment: after a probe, no note that none ran', $environment([], [], null, ['project_code_executed' => true, 'probes' => ['maker' => ['status' => 'completed']]]), [[], [$maker]]);
+    $same('environment: a capability reported not installed fails, named', $environment(['mate.installed' => false]), [['capability mate'], [$noProbe, $maker]]);
+    $same('environment: a capability reported incompatible fails, named', $environment(['debug.compatible' => false]), [['capability debug'], [$noProbe, $maker]]);
+    $same('environment: a capability reported unconfigured fails, named', $environment(['mago.configured' => false]), [['capability mago'], [$noProbe, $maker]]);
+    $same('environment: a capability the record lists and the report omits fails, named', $environment(['serena.' => null]), [['capability serena'], [$noProbe, $maker]]);
+    $same('environment: a null the record names passes, with its reason as a note', $environment(['browser.configured' => null], $receipt), [[], [$noProbe, 'browser: configured not verified by the report; '.$receipt['browser'], $maker]]);
+    $same('environment: a null the record does not name fails, named', $environment(['browser.configured' => null]), [['capability browser'], [$noProbe, $maker]]);
+    $same('environment: a false the record names unverified still fails', $environment(['browser.configured' => false], $receipt), [['capability browser'], [$noProbe, $maker]]);
+    $same('environment: an unverified name the report verifies fails, so it is removed', $environment([], $receipt), [['record-unverified browser'], [$noProbe, $maker]]);
+    $same('environment: a capability whose file the record does not list is not judged, and says so', $environment(['browser.configured' => false], [], array_values(array_diff($recorded, ['.uxor/browser.mjs']))), [[], [$noProbe, 'browser: not judged, the install record lists no .uxor/browser.mjs', $maker]]);
+
     // the mago phase, over a stand-in for Mago that answers each command as the case says
     $magoDir = sys_get_temp_dir().'/install-check-mago-'.bin2hex(random_bytes(6));
     try {
@@ -1166,6 +1317,8 @@ function selfTest(): int
         ]), ['FAIL', ['mago-format src/Controller/RevenueAssistantController.php'], [...$guard, 'format --check', 'format --dry-run']]);
         $same('mago: a lint error fails the phase, named', $mago(['lint' => [1, "error[no-empty]: empty block\n  --> src/Kernel.php:3:1\n"]]), ['FAIL', ['mago-lint src/Kernel.php'], [...$guard, 'format --check', 'lint']]);
         $same('mago: an analysis error fails the phase, named', $mago(['analyze' => [1, "error[undefined-function]: x\n  --> ".$magoDir."/app/src/Kernel.php:2:5\n"]]), ['FAIL', ['mago-analyze src/Kernel.php'], [...$guard, 'format --check', 'lint', 'analyze']]);
+        $same('mago: a warning\'s file is not named beside an error\'s', $mago(['analyze' => [1, "warning[mixed-assignment]: x\n   ┌─ src/Controller/RevenueAssistantController.php:34:25\n\nerror[undefined-function]: y\n   ┌─ src/Kernel.php:2:5\n\nerror: found 2 issues: 1 error(s), 1 warning(s)\n"]]), ['FAIL', ['mago-analyze src/Kernel.php'], [...$guard, 'format --check', 'lint', 'analyze']]);
+        $same('mago: with no error-level issue, every file the output names', $mago(['lint' => [1, "warning[literal-named-argument]: x\n   ┌─ src/Controller/RevenueAssistantController.php:3:1\n\nwarning: found 1 issues: 1 warning(s)\n"]]), ['FAIL', ['mago-lint src/Controller/RevenueAssistantController.php'], [...$guard, 'format --check', 'lint']]);
         $same('mago: a failure that names no file of the app fails the phase', $mago(['lint' => [2, "error: the configuration is not valid\n"]]), ['FAIL', ['mago-lint mago lint'], [...$guard, 'format --check', 'lint']]);
         $same('mago: a scope with no files fails the phase', $mago(['list-files --command linter' => [0, '']]), ['FAIL', ['mago-scope linter'], ['--version', 'list-files --command formatter', 'list-files --command linter']]);
         $same('mago: a scope Mago cannot list fails the phase', $mago(['list-files --command formatter' => [2, "error: no such scope\n"]]), ['FAIL', ['mago-scope formatter'], ['--version', 'list-files --command formatter']]);
@@ -1270,7 +1423,7 @@ if (in_array('ERROR', $statuses, true)) {
 }
 if (isset($options['report']) && is_string($options['report'])) {
     file_put_contents($options['report'], json_encode(['phases' => array_map(static fn (Phase $phase): array => [
-        'name' => $phase->name, 'status' => $phase->status, 'why' => $phase->why, 'problems' => $phase->problems, 'output' => $phase->output,
+        'name' => $phase->name, 'status' => $phase->status, 'why' => $phase->why, 'problems' => $phase->problems, 'notes' => $phase->notes, 'output' => $phase->output,
     ], $phases)], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)."\n");
 }
 exit($exit);
