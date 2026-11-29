@@ -145,6 +145,7 @@ final class ExportStaticCommand
      */
     public static function rewrite(string $html, string $basePath, string $path): string
     {
+        // Ported from the source as is: a no-op while the app has no Live components (no symfony/ux-live-component).
         // No server answers Live Components here: without their controller, a click does nothing instead of opening
         // Live's error dialog
         $html = self::checked(preg_replace_callback(

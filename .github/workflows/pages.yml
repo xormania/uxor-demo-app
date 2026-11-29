@@ -1,4 +1,4 @@
-# The static tour on GitHub Pages (work order A-PUB1 to A-PUB4). The build job exports the nine pages and their
+# The static tour on GitHub Pages. The build job exports the nine pages and their
 # compiled assets in the app's own runtime image, under the repository's base path, and checks the export's files and
 # links before uploading it. The deploy job, the only one holding the Pages permissions, runs the pinned deploy action
 # and nothing else; a third job checks the deployed index and sign-in page for the static copy's notice.
@@ -32,7 +32,7 @@ jobs:
               run: docker compose build php
 
             # In the runtime, as every file an install generates is generated there. The development environment with
-            # debug off, as the source's static build ran: the production guard (A-SEC1) stays as it is.
+            # debug off, as the source's static build ran: the guard that keeps the app out of production stays as it is.
             - name: Export the static tour
               env:
                   BASE_PATH: /${{ github.event.repository.name }}
@@ -72,7 +72,7 @@ jobs:
               id: deployment
               uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
 
-    # The deployed index and sign-in page must answer with the static copy's notice (A-PUB3). Pages may take a moment to
+    # The deployed index and sign-in page must answer with the static copy's notice. Pages may take a moment to
     # serve a new deployment, so the check is asked again for about two minutes before the job fails.
     check:
         name: Check the deployed tour
