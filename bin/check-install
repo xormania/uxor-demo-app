@@ -9,7 +9,9 @@ declare(strict_types=1);
  * - The record (uxor-install.json) names the kit, its tag and full commit, the Composer package, every recipe in
  *   install order, the files the package's install writes (committed or ignored) and any change made after installing.
  * - A fresh clone of HEAD, installed with Composer, leaves every committed file unchanged and writes nothing that is
- *   not ignored. So a dependency cannot switch on a Mate extension, or bring agent instructions, unreviewed.
+ *   not ignored. So a dependency cannot switch on a Mate extension, or bring agent instructions, unreviewed. The four
+ *   files Mate's discovery rewrites on every install are committed, and they hold its managed blocks, balanced:
+ *   discovery reports success even when it wrote nothing, so the files are compared, never its exit status.
  * - The committed recipe files equal a fresh `ux:install` of the recorded recipes at the recorded revision, into a
  *   temporary directory.
  * - The package's own tools (`uxor setup`, a preview; `uxor environment`; native Mago) run, and write nothing that is
@@ -28,6 +30,10 @@ declare(strict_types=1);
  */
 
 const RECORD = 'uxor-install.json';
+/** What Mate's discovery rewrites on every install and update once mate/extensions.php exists. */
+const MATE_GUIDANCE = ['AGENTS.md', 'CLAUDE.md', 'mate/AGENT_INSTRUCTIONS.md', 'mate/extensions.php'];
+const AGENTS_BLOCK = ['<!-- BEGIN AI_MATE_INSTRUCTIONS -->', '<!-- END AI_MATE_INSTRUCTIONS -->'];
+const CLAUDE_BLOCK = ['<!-- BEGIN AI_MATE_AGENTS_IMPORT -->', '<!-- END AI_MATE_AGENTS_IMPORT -->'];
 const DIFF_LINES = 40;
 
 /** @return array{int, string, string} the exit status, standard output and standard error of a command, run without a shell */
@@ -201,6 +207,9 @@ function recordProblems(mixed $record, mixed $manifest, mixed $lock): array
         foreach (array_intersect($committed, $ignored) as $path) {
             $add('package_files', \sprintf('%s is listed as committed and as ignored', $path));
         }
+        foreach (array_diff(MATE_GUIDANCE, $committed) as $path) {
+            $add('package_files.committed', \sprintf('%s is not listed: Mate\'s discovery rewrites it on every install, so the app commits it and the check compares it', $path));
+        }
         if (!is_array($files['edits'] ?? null) || !array_is_list($files['edits'])) {
             $add('package_files.edits', 'expected a list of {"path", "holds", "reason"}');
         } else {
@@ -331,6 +340,45 @@ function setupPlanProblems(array $result, array $committed): array
         if (in_array($path, $committed, true) && 'preserve' !== ($file['action'] ?? null)) {
             $problems[] = problem('setup-plans', $path, 'the preview plans '.(string) ($file['action'] ?? '?').' on a committed file');
         }
+    }
+
+    return $problems;
+}
+
+/**
+ * The committed agent files hold Mate's managed blocks as discovery keeps them. A CLAUDE.md that only names AGENTS.md,
+ * without the import block, counts as bridged for Mate, which then writes nothing; an AGENTS.md whose block is missing,
+ * repeated or unbalanced is refused with a warning, and discovery still reports success.
+ *
+ * @param callable(string): ?string $content a committed file's content, or null when it is missing
+ */
+function mateGuidanceProblems(callable $content): array
+{
+    $problems = [];
+    $block = static function (string $text, array $markers): ?string {
+        [$start, $end] = $markers;
+        if (1 !== substr_count($text, $start) || 1 !== substr_count($text, $end) || strpos($text, $start) > strpos($text, $end)) {
+            return null;
+        }
+        $from = strpos($text, $start) + strlen($start);
+
+        return substr($text, $from, strpos($text, $end) - $from);
+    };
+    foreach (MATE_GUIDANCE as $path) {
+        if (null === $content($path) || '' === trim((string) $content($path))) {
+            $problems[] = problem('mate-guidance', $path, 'missing or empty after the install');
+        }
+    }
+    $claude = $content('CLAUDE.md');
+    if (null !== $claude) {
+        $import = $block($claude, CLAUDE_BLOCK);
+        if (null === $import || !preg_match('/^@(?:\.\/)?AGENTS\.md\s*$/m', $import)) {
+            $problems[] = problem('mate-guidance', 'CLAUDE.md', 'expected one balanced '.CLAUDE_BLOCK[0].' … '.CLAUDE_BLOCK[1].' block holding the line @AGENTS.md: without it, Mate takes a CLAUDE.md that names AGENTS.md as bridged and writes nothing');
+        }
+    }
+    $agents = $content('AGENTS.md');
+    if (null !== $agents && null === $block($agents, AGENTS_BLOCK)) {
+        $problems[] = problem('mate-guidance', 'AGENTS.md', 'expected one balanced '.AGENTS_BLOCK[0].' … '.AGENTS_BLOCK[1].' block: Mate refuses a missing, repeated or unbalanced one with a warning and still reports success');
     }
 
     return $problems;
@@ -550,6 +598,7 @@ function check(string $root, string $tmp): array
         }
         $content = static fn (string $path): string => (string) @file_get_contents($app.'/'.$path);
         $install->add(editProblems($files['edits'], $content));
+        $install->add(mateGuidanceProblems(static fn (string $path): ?string => is_file($app.'/'.$path) ? (string) file_get_contents($app.'/'.$path) : null));
         $install->add(absolutePathProblems(
             array_combine($files['committed'], array_map($content, $files['committed'])) ?: [],
             [$app, (string) realpath($app), $root, (string) realpath($root), $tmp, (string) realpath($tmp), sys_get_temp_dir(), (string) getenv('HOME')],
@@ -628,7 +677,7 @@ function selfTest(): int
         'recipes' => ['button', 'card'],
         'runtime' => ['command' => 'docker compose run --rm --no-deps --entrypoint php php', 'php' => '8.5'],
         'package_files' => [
-            'committed' => ['AGENTS.md', 'mate/config.php'],
+            'committed' => ['AGENTS.md', 'CLAUDE.md', 'mate/AGENT_INSTRUCTIONS.md', 'mate/extensions.php', 'mate/config.php'],
             'ignored' => ['.uxor/'],
             'edits' => [['path' => 'mate/config.php', 'holds' => "->set('mate.php_version', null)", 'reason' => 'every runtime']],
             'notes' => [],
@@ -655,6 +704,10 @@ function selfTest(): int
     $stray = $record;
     $stray['package_files']['edits'][0]['path'] = 'mago.toml';
     $expect('an edit to a file not listed as committed', recordProblems($stray, $manifest, $lock), ['record '.RECORD.' package_files.edits']);
+    $unlisted = $record;
+    $unlisted['package_files']['committed'] = ['AGENTS.md', 'mate/AGENT_INSTRUCTIONS.md', 'mate/extensions.php', 'mate/config.php'];
+    $unlisted['package_files']['ignored'][] = 'CLAUDE.md';
+    $expect('Mate\'s CLAUDE.md ignored instead of committed', recordProblems($unlisted, $manifest, $lock), ['record '.RECORD.' package_files.committed']);
     $outside = $record;
     $outside['package_files']['ignored'][] = '/home/me/.uxor';
     $expect('an absolute path in the lists', recordProblems($outside, $manifest, $lock), ['record '.RECORD.' package_files.ignored']);
@@ -680,6 +733,20 @@ function selfTest(): int
     $plan['data']['files'][] = ['path' => '.uxor/setup-ownership.json', 'action' => 'update'];
     $expect('a preview that updates a committed file', setupPlanProblems($plan, ['mago.toml', '.uxor/setup-ownership.json']), ['setup-plans .uxor/setup-ownership.json']);
     $expect('a setup that changed a file', setupPlanProblems(['changes' => [['path' => 'mago.toml', 'action' => 'update']]], []), ['setup-changed mago.toml']);
+
+    $guidance = [
+        'AGENTS.md' => "# App\n\n<!-- BEGIN AI_MATE_INSTRUCTIONS -->\nAI Mate: …\n<!-- END AI_MATE_INSTRUCTIONS -->\n",
+        'CLAUDE.md' => "# CLAUDE.md\n\n<!-- BEGIN AI_MATE_AGENTS_IMPORT -->\n@AGENTS.md\n<!-- END AI_MATE_AGENTS_IMPORT -->\n",
+        'mate/AGENT_INSTRUCTIONS.md' => "## Tools\n",
+        'mate/extensions.php' => "<?php return [];\n",
+    ];
+    $with = static fn (array $changes): callable => static fn (string $path): ?string => array_key_exists($path, $changes) ? $changes[$path] : ($guidance[$path] ?? null);
+    $expect('Mate\'s blocks as discovery keeps them', mateGuidanceProblems($with([])), []);
+    $expect('a CLAUDE.md that only names AGENTS.md', mateGuidanceProblems($with(['CLAUDE.md' => "Read AGENTS.md first.\n"])), ['mate-guidance CLAUDE.md']);
+    $expect('an import block without the import', mateGuidanceProblems($with(['CLAUDE.md' => "<!-- BEGIN AI_MATE_AGENTS_IMPORT -->\nsee AGENTS.md\n<!-- END AI_MATE_AGENTS_IMPORT -->\n"])), ['mate-guidance CLAUDE.md']);
+    $expect('an AGENTS.md block without its end', mateGuidanceProblems($with(['AGENTS.md' => "<!-- BEGIN AI_MATE_INSTRUCTIONS -->\nAI Mate\n"])), ['mate-guidance AGENTS.md']);
+    $expect('an AGENTS.md block twice', mateGuidanceProblems($with(['AGENTS.md' => str_repeat("<!-- BEGIN AI_MATE_INSTRUCTIONS -->\nx\n<!-- END AI_MATE_INSTRUCTIONS -->\n", 2)])), ['mate-guidance AGENTS.md']);
+    $expect('the instructions missing', mateGuidanceProblems($with(['mate/AGENT_INSTRUCTIONS.md' => null])), ['mate-guidance mate/AGENT_INSTRUCTIONS.md']);
 
     $expect('the edit held', editProblems([['path' => 'm', 'holds' => 'null']], static fn (): string => "->set('x', null)"), []);
     $expect('the edit lost', editProblems([['path' => 'm', 'holds' => 'null']], static fn (): string => "->set('x', '8.4')"), ['edit m']);
