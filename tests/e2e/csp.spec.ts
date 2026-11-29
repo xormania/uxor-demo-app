@@ -1,7 +1,9 @@
 /*
  * Ported from xormania/uxor tests/e2e/csp.spec.ts at tag 0.3.5 (fee660e9f9ef67b88a30fb850c8f6fd344d9b6b0), the app's
- * four cases (source lines 54, 61, 72 and 91) and the helpers they use, with the same assertions (A-TST1); paths at
- * the root (DA2). The source's other cases are of UXor's test host (lab, forms and preview pages, A-TST6).
+ * four cases (source lines 54, 61, 72 and 91) and the helpers they use, with the same assertions; the source's /demo
+ * paths are at the root here. The source's other cases are of UXor's test host (its lab, forms and preview pages),
+ * which the app does not have. The only addition: a case that would otherwise first fail on a missing page at the
+ * test's time limit first asserts that the page it opens answers 200, so it fails there at once.
  */
 import type { APIResponse, Page, Response } from '@playwright/test';
 import { test, expect, recordDarkAtFirstBody } from './fixtures';
@@ -73,7 +75,7 @@ test.describe('system in dark mode', { tag: '@demo-app' }, () => {
 });
 
 test("Turbo's progress bar gets its style and the brand color", { tag: '@demo-app' }, async ({ page }) => {
-    await page.goto('/login');
+    expect((await page.goto('/login'))?.status(), 'the page answers').toBe(200);
     await page.waitForFunction(() => 'Turbo' in window);
     const bar = await page.evaluate(() => {
         const element = document.createElement('div');

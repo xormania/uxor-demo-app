@@ -1,12 +1,14 @@
 /*
  * Ported from xormania/uxor tests/e2e/demo-app.spec.ts at tag 0.3.5 (fee660e9f9ef67b88a30fb850c8f6fd344d9b6b0), with
- * the same assertions (A-TST1). Changes:
- * - paths: the source's /demo paths at the root (DA2), and routes from ./routes, a static list (the source's
+ * the same assertions. Changes:
+ * - paths: the source's /demo paths are at the root, and routes come from ./routes, a static list (the source's
  *   ./inventory runs a console command of UXor's test host on import);
  * - the two Showcase checks (source lines 187 and 209) assert where the link goes, the matching page of UXor's public
- *   site, instead of following it: the page guard blocks every request that leaves the app (A-TST3);
+ *   site, instead of following it: the page guard blocks every request that leaves the app;
  * - the favicon check (source line 485) covers the app's pages: the source also fetched a recipe preview of UXor's test
- *   host, which the app does not have (not ported).
+ *   host, which the app does not have (not ported);
+ * - the only additions: a test that would otherwise first fail on a missing page at the test's time limit first
+ *   asserts that the page it opens answers 200, so it fails there at once.
  */
 import type { Page } from '@playwright/test';
 import { test, expect, expectA11y, collectAutocompleteAssetRequests, controllersConnected, turboVisitDone, markDocument, type CancelledRequest } from './fixtures';
@@ -14,7 +16,7 @@ import { observeTurbo, turboOperation } from './transitions';
 import { demoRoutePaths, showcase } from './routes';
 
 test('the forgot-password block confirms without telling whether the account exists', async ({ page }) => {
-    await page.goto('/forgot-password');
+    expect((await page.goto('/forgot-password'))?.status(), 'the page answers').toBe(200);
     await page.getByRole('textbox', { name: 'Email' }).fill('nobody@example.com');
     await page.getByRole('button', { name: 'Send the reset link' }).click();
     await expect(page.getByText('If an account exists for that email address')).toBeVisible();
@@ -32,7 +34,7 @@ test('the settings layout marks the current section and the profile block saves'
 // the drawer's own behavior (Escape, the backdrop, the focus given back, a link closing it, Back): lab.mobile-nav
 test('on a phone the drawer holds the sidebar navigation, then the navbar menu', async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
-    await page.goto('/settings/profile');
+    expect((await page.goto('/settings/profile'))?.status(), 'the page answers').toBe(200);
     await expect(page.locator('#sidebar')).toBeHidden();
     await expect(page.getByRole('navigation', { name: 'Site' })).toHaveCount(0);
     await page.getByRole('button', { name: 'Open menu' }).click();
@@ -63,7 +65,7 @@ test('the not-found block answers 404 and passes axe', async ({ page, allowHttpE
 });
 
 test('every layout keeps the same toast region: a toast closed on another layout does not come back on Back', async ({ page }) => {
-    await page.goto('/settings/profile');
+    expect((await page.goto('/settings/profile'))?.status(), 'the page answers').toBe(200);
     await page.getByRole('button', { name: 'Save changes' }).click();
     const region = page.getByRole('region', { name: 'Notifications' });
     await expect(region.getByText('Profile saved.')).toBeVisible();
@@ -115,7 +117,7 @@ async function expectPageEntrance(page: Page, properties: string[]) {
 test('a cached settings preview stays still and the fresh response enters', async ({ page }) => {
     await page.emulateMedia({ reducedMotion: 'no-preference' });
     await observePageEntrance(page);
-    await page.goto('/settings/profile');
+    expect((await page.goto('/settings/profile'))?.status(), 'the page answers').toBe(200);
     await expectPageEntrance(page, ['opacity', 'translate']);
     const settings = page.getByRole('navigation', { name: 'Settings' });
     await turboOperation(page, { url: '/settings/notifications' }, () => settings.getByRole('link', { name: 'Notifications' }).press('Enter'));
@@ -143,7 +145,7 @@ test('a cached settings preview stays still and the fresh response enters', asyn
 // value wins): Turbo loads a page in full when its tracked elements differ from the current page's, so a page from a
 // new deploy never runs beside the old scripts
 test('a page whose tracked importmap changed between two visits, as after a deploy, is loaded in full', async ({ page }) => {
-    await page.goto('/settings/profile');
+    expect((await page.goto('/settings/profile'))?.status(), 'the page answers').toBe(200);
     const settings = page.getByRole('navigation', { name: 'Settings' });
     const sameDocument = await markDocument(page);
 

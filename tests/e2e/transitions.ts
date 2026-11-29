@@ -1,6 +1,6 @@
 /*
  * Copied from xormania/uxor tests/e2e/transitions.ts at tag 0.3.5 (fee660e9f9ef67b88a30fb850c8f6fd344d9b6b0), only as
- * far as the app's tests use it (A-TST2): observeTurbo() and turboOperation(), with the event recorder they read. The
+ * far as the app's tests use it: observeTurbo() and turboOperation(), with the event recorder they read. The
  * source's comments about its lab scaffold are left out; the lab's own steps (shown, visit, back, forward, frames) are
  * not copied.
  */

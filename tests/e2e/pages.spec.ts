@@ -1,9 +1,8 @@
 /*
  * The layouts and blocks as pages of the app, at desktop and phone width, compared with
- * screenshots/<page>-<viewport>.png beside this spec: the source's 18 reference baselines, unchanged (A-VIS1,
- * screenshots/SHA256SUMS). Ported from xormania/uxor tests/e2e/examples/pages.spec.ts at tag 0.3.5
- * (fee660e9f9ef67b88a30fb850c8f6fd344d9b6b0), with the same assertions (A-TST1); the pages come from ./routes, a
- * static list.
+ * screenshots/<page>-<viewport>.png beside this spec: the source's 18 reference baselines, unchanged (their SHA-256
+ * digests are in screenshots/SHA256SUMS). Ported from xormania/uxor tests/e2e/examples/pages.spec.ts at tag 0.3.5
+ * (fee660e9f9ef67b88a30fb850c8f6fd344d9b6b0), with the same assertions; the pages come from ./routes, a static list.
  */
 import { demoAppScreenshots, demoPages, viewports } from './routes';
 import { expect, screenshotAnnotation, test } from './fixtures';

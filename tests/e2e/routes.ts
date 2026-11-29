@@ -2,7 +2,7 @@
  * The app's routes, listed by hand. The source's specs read them from xormania/uxor tests/e2e/inventory.ts (tag 0.3.5,
  * fee660e9f9ef67b88a30fb850c8f6fd344d9b6b0), which on import runs a console command of UXor's test host; the app has
  * no such command, so this static list replaces it, with the source's names and order. Paths are the source's /demo
- * paths at the root (DA2).
+ * paths at the root.
  */
 
 // The layouts and blocks as pages of the app (pages.spec.ts)
@@ -22,7 +22,7 @@ export const demoRoutePaths = [...Object.values(demoPages)];
 export const demoAppScreenshots = ['tests', 'e2e', 'screenshots'];
 export const viewports = { desktop: { width: 1280, height: 800 }, mobile: { width: 390, height: 844 } };
 
-// Where the navbar's Showcase links go: the matching page of UXor's public site, or its gallery (A-PG3, DA3)
+// Where the navbar's Showcase links go: the matching page of UXor's public site, or its gallery
 export const showcase = {
     forms: 'https://xormania.github.io/uxor/r/form-theme/',
     allScenarios: 'https://xormania.github.io/uxor/#recipes',

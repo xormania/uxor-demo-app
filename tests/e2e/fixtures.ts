@@ -1,7 +1,7 @@
 /*
  * Copied from xormania/uxor tests/e2e/fixtures.ts at tag 0.3.5 (fee660e9f9ef67b88a30fb850c8f6fd344d9b6b0), only as far
- * as the app's tests use it (A-TST2); screenshotAnnotation() from tests/e2e/examples/fixtures.ts at the same revision.
- * The page guard is kept whole (A-TST3). It is the app's own test code: the UXor package gives a consumer browser
+ * as the app's tests use it; screenshotAnnotation() from tests/e2e/examples/fixtures.ts at the same revision.
+ * The page guard is kept whole. It is the app's own test code: the UXor package gives a consumer browser
  * diagnostics and no page guard, so guardPage() and guardedTest come from the source's tests, layered here on the
  * package's test. Changes:
  * - the base test is the UXor package's consumer entry, .uxor/browser.mjs, which attaches the package's browser

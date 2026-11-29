@@ -1,7 +1,7 @@
 /*
  * Ported from xormania/uxor tests/e2e/lab.side-nav.spec.ts at tag 0.3.5 (fee660e9f9ef67b88a30fb850c8f6fd344d9b6b0),
- * the app's two cases (source lines 189 and 220), with the same assertions (A-TST1); paths at the root (DA2). The
- * source's other cases are of UXor's test host lab (A-TST6).
+ * the app's two cases (source lines 189 and 220), with the same assertions; the source's /demo paths are at the root.
+ * The source's other cases are of UXor's test host lab, which the app lacks.
  */
 import { test, expect, turboVisitDone } from './fixtures';
 
