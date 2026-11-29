@@ -18,19 +18,19 @@ use Symfony\Component\HttpKernel\HttpKernelInterface;
 use Symfony\Contracts\Service\ResetInterface;
 
 /**
- * The app's static export (work order A-EXP1, A-EXP4). It writes the nine pages, each as the kernel answers it for a
- * static export, and the compiled assets of the current compile only, under the base path. A page answering anything
- * but 200, or a not-found page answering anything but 404, fails the export and names the page.
+ * The app's static export. It writes the nine pages, each as the kernel answers it for a static export, and the
+ * compiled assets of the current compile only, under the base path. A page answering anything but 200, or a not-found
+ * page answering anything but 404, fails the export and names the page.
  *
  * The command is built as the source's ExportStaticAssetsTest built it (xormania/uxor 0.3.5, fee660e9,
  * demo/tests/Command/ExportStaticAssetsTest.php), with stubs for the kernel and the importmap, and without the kit
- * reader the app has none of (A-INS6). So no page of the app is needed here: the pages are A2's, and their notice and
- * its placement are DemoExportTest's. Each test asserts first that the command exists, so its absence fails an
- * assertion.
+ * reader the app has none of (it holds no path into a UXor checkout). So no page of the app is needed here: the pages
+ * are built and tested elsewhere, and their notice and its placement are DemoExportTest's. Each test asserts first that
+ * the command exists, so its absence fails an assertion.
  */
 final class ExportStaticCommandTest extends TestCase
 {
-    /** Each page the static tour holds, at the paths of DA2, and the file it is saved as. */
+    /** Each page the static tour holds, at the app's paths (the source's /demo pages are at the root), and its file. */
     private const PAGES = [
         '/' => 'index.html',
         '/login' => 'login/index.html',

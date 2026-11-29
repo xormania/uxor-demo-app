@@ -4,7 +4,7 @@
 declare(strict_types=1);
 
 /*
- * The check of an exported static tour (work order A-EXP2, A-EXP4), over the directory `app:export-static` wrote:
+ * The check of an exported static tour, over the directory `app:export-static` wrote:
  *
  * - files: the nine pages are there, and so is the compiled assets' manifest. A missing index or not-found page fails
  *   by name, since the static host serves those two at the site's root and for every unknown address.
@@ -18,7 +18,7 @@ declare(strict_types=1);
  * Exit: 0 passed; 1 failed; 2 bad usage (no directory, or a base path that is not a URL path).
  */
 
-/** Each page of the static tour, at the paths of DA2, as the export saves it. */
+/** Each page of the static tour as the export saves it, at the app's paths (the source's /demo pages, at the root). */
 const PAGES = [
     'index.html', 'login/index.html', 'signup/index.html', 'forgot-password/index.html', 'settings/profile/index.html',
     'settings/notifications/index.html', 'settings/billing/index.html', 'blank/index.html', 'not-found/index.html',

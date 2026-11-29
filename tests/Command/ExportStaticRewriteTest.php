@@ -1,9 +1,9 @@
 <?php
 
 // Ported from xormania/uxor 0.3.5 (fee660e9f9ef67b88a30fb850c8f6fd344d9b6b0), demo/tests/Command/ExportStaticRewriteTest.php.
-// Changes: the preview links' data set is not ported (a preview route, A-TST6), and the healthy page loses its preview
-// link; a page of the app is any path, not only /demo/...; the notice's link goes to UXor's site (A-EXP3, DA3); the
-// base path is the app's; one leading assertion per test that the export command exists.
+// Changes: the preview links' data set is not ported (a preview route: the app tests only its own pages), and the
+// healthy page loses its preview link; a page of the app is any path, not only /demo/...; the notice's link goes to
+// UXor's recipe gallery; the base path is the app's; one leading assertion per test that the export command exists.
 
 namespace App\Tests\Command;
 

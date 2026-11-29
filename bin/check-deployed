@@ -4,7 +4,7 @@
 declare(strict_types=1);
 
 /*
- * The check after a deployment of the static tour (work order A-PUB3). The site's index and one inner page must each
+ * The check after a deployment of the static tour. The site's index and one inner page must each
  * answer 200 and carry the static copy's notice. The index is the dashboard, on the app layout, where the notice sits
  * beside the sidebar; the inner page is the sign-in page, on the auth layout, where it opens the page.
  *
