@@ -27,7 +27,12 @@ final class RevenueAssistantController extends AbstractController
 
     private const UNKNOWN_REQUEST = 'Choose weekly, yearly or all-time revenue using one of the example requests.';
 
-    #[Route('/revenue-assistant', name: 'app_demo_revenue_assistant', methods: ['GET'], options: ['uxor_security' => 'public-reference'])]
+    #[Route(
+        '/revenue-assistant',
+        name: 'app_demo_revenue_assistant',
+        methods: ['GET'],
+        options: ['uxor_security' => 'public-reference'],
+    )]
     public function __invoke(Request $request): Response
     {
         $prompt = $request->query->getString('prompt');
@@ -39,11 +44,17 @@ final class RevenueAssistantController extends AbstractController
             return new EventStreamResponse(static function () use ($period, $run): \Generator {
                 yield new ServerEvent(json_encode(['type' => 'RUN_STARTED', ...$run], \JSON_THROW_ON_ERROR));
                 if (null === $period) {
-                    yield new ServerEvent(json_encode(['type' => 'RUN_ERROR', 'message' => self::UNKNOWN_REQUEST], \JSON_THROW_ON_ERROR));
+                    yield new ServerEvent(json_encode(
+                        ['type' => 'RUN_ERROR', 'message' => self::UNKNOWN_REQUEST],
+                        \JSON_THROW_ON_ERROR,
+                    ));
 
                     return;
                 }
-                yield new ServerEvent(json_encode(['type' => 'STATE_SNAPSHOT', 'snapshot' => ['revenuePeriod' => $period]], \JSON_THROW_ON_ERROR));
+                yield new ServerEvent(json_encode(
+                    ['type' => 'STATE_SNAPSHOT', 'snapshot' => ['revenuePeriod' => $period]],
+                    \JSON_THROW_ON_ERROR,
+                ));
                 yield new ServerEvent(json_encode(['type' => 'RUN_FINISHED', ...$run], \JSON_THROW_ON_ERROR));
             }, headers: ['Vary' => 'Accept']);
         }
@@ -52,9 +63,13 @@ final class RevenueAssistantController extends AbstractController
             $response = $this->redirectToRoute('app_demo', ['revenue' => $period]);
         } else {
             $invalid = $request->query->has('prompt');
-            $response = $this->render('demo_app/revenue_assistant.html.twig', [
-                'error' => $invalid ? self::UNKNOWN_REQUEST : '',
-            ], new Response(status: $invalid ? Response::HTTP_UNPROCESSABLE_ENTITY : Response::HTTP_OK));
+            $response = $this->render(
+                'demo_app/revenue_assistant.html.twig',
+                [
+                    'error' => $invalid ? self::UNKNOWN_REQUEST : '',
+                ],
+                new Response(status: $invalid ? Response::HTTP_UNPROCESSABLE_ENTITY : Response::HTTP_OK),
+            );
         }
         $response->setVary('Accept', false);
 
