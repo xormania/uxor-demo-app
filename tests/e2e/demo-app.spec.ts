@@ -74,6 +74,107 @@ test('the settings layout marks the current section and the profile block saves'
     await expect(page.getByRole('region', { name: 'Notifications' }).getByText('Profile saved.')).toBeVisible();
 });
 
+// EventSource.close() on a terminal message can finish the GET as cancelled in Chromium and WebKit.
+function closedRevenueStream(page: Page, prompt: string): CancelledRequest {
+    const url = new URL('/revenue-assistant', page.url());
+    url.searchParams.set('prompt', prompt);
+    return { url: url.href, method: 'GET', accept: 'text/event-stream', count: 1 };
+}
+
+test('a revenue request can be retried and opens its chart and data table through Turbo', async ({ page, allowCancelledRequest }) => {
+    await page.goto('/revenue-assistant');
+    await controllersConnected(page);
+    const sameDocument = await markDocument(page);
+    const prompt = page.getByRole('textbox', { name: 'Revenue request' });
+    const submit = page.getByRole('button', { name: 'Show revenue' });
+    allowCancelledRequest(closedRevenueStream(page, 'Show monthly revenue'));
+    await prompt.fill('Show monthly revenue');
+    await submit.click();
+    await expect(page.locator('form').getByRole('status')).toContainText('Choose weekly, yearly or all-time revenue');
+    await expect(page).toHaveURL(/\/revenue-assistant$/);
+
+    allowCancelledRequest(closedRevenueStream(page, 'Show weekly revenue'));
+    await prompt.fill('Show weekly revenue');
+    await turboOperation(page, { url: '/?revenue=week' }, () => submit.click());
+    await sameDocument.expectKept();
+    await expect(page.getByRole('tab', { name: 'This week', selected: true })).toBeVisible();
+    const panel = page.getByRole('tabpanel', { name: 'This week' });
+    await expect(panel.getByRole('img', { name: 'Revenue this week' })).toBeVisible();
+    await panel.getByText('Show the data as a table').click();
+    const table = panel.getByRole('table', { name: 'Revenue this week' });
+    await expect(table).toBeVisible();
+    await expect(table.getByRole('columnheader')).toHaveText(['Day', 'Revenue ($)']);
+    await expect(table.getByRole('rowheader')).toHaveText(['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']);
+});
+
+for (const [failure, ending] of [
+    ['malformed JSON', 'data: {\n\n'],
+    ['an interrupted stream', ''],
+    ['a different run finishing', 'data: {"type":"RUN_FINISHED","threadId":"revenue","runId":"other"}\n\n'],
+]) {
+    test(`a revenue request stays on the form after ${failure}`, async ({ page, allowCancelledRequest }) => {
+        await page.goto('/revenue-assistant');
+        await controllersConnected(page);
+        await page.route('**/revenue-assistant?*', (route) => route.fulfill({
+            contentType: 'text/event-stream',
+            body: 'data: {"type":"RUN_STARTED","threadId":"revenue","runId":"trial"}\n\n'
+                + 'data: {"type":"STATE_SNAPSHOT","snapshot":{"revenuePeriod":"week"}}\n\n'
+                + ending,
+        }));
+        allowCancelledRequest(closedRevenueStream(page, 'Show weekly revenue'));
+        await page.getByRole('textbox', { name: 'Revenue request' }).fill('Show weekly revenue');
+        await page.getByRole('button', { name: 'Show revenue' }).click();
+        await expect(page.locator('form').getByRole('status')).toHaveText('The revenue request did not finish. Try again.');
+        await expect(page).toHaveURL(/\/revenue-assistant$/);
+    });
+}
+
+test('leaving a pending revenue request closes its stream and Back restores a form that can retry', async ({ page }) => {
+    await page.addInitScript(() => {
+        // Hold the stream open until the controller closes it. No server delay or reconnect is needed.
+        const streams: { closed: boolean }[] = [];
+        Object.assign(window, {
+            revenueStreams: streams,
+            EventSource: class {
+                private state = { closed: false };
+                constructor() {
+                    streams.push(this.state);
+                }
+                close() {
+                    this.state.closed = true;
+                }
+            },
+        });
+    });
+    const streamStates = () => page.evaluate(() => (
+        window as Window & { revenueStreams: { closed: boolean }[] }
+    ).revenueStreams.map(({ closed }) => closed));
+
+    await page.goto('/revenue-assistant');
+    await controllersConnected(page);
+    const sameDocument = await markDocument(page);
+    const prompt = page.getByRole('textbox', { name: 'Revenue request' });
+    const submit = page.getByRole('button', { name: 'Show revenue' });
+    const status = page.locator('form').getByRole('status');
+    await prompt.fill('Show weekly revenue');
+    await submit.click();
+    await expect(status).toHaveText('Looking up revenue…');
+    expect(await streamStates()).toEqual([false]);
+
+    const dashboard = page.getByRole('navigation', { name: 'Main' }).getByRole('treeitem', { name: 'Dashboard' });
+    await turboOperation(page, { url: '/' }, () => dashboard.press('Enter'));
+    expect(await streamStates()).toEqual([true]);
+    await turboOperation(page, { url: '/revenue-assistant' }, () => page.goBack());
+    await sameDocument.expectKept();
+    await controllersConnected(page);
+    await expect(status).toHaveText('');
+
+    await prompt.fill('Show yearly revenue');
+    await submit.click();
+    await expect(status).toHaveText('Looking up revenue…');
+    expect(await streamStates()).toEqual([true, false]);
+});
+
 test('the dashboard does not load unused autocomplete assets', async ({ page }) => {
     const vendorRequests = collectAutocompleteAssetRequests(page);
     await page.goto('/');
@@ -399,5 +500,16 @@ test.describe('at 320px', () => {
             expect(text).not.toMatch(/\]\(https?:/);
             expect(text).not.toMatch(/`[^`\n]+`/);
         });
+    }
+});
+
+test('every demo page names an icon, so a browser asks for no /favicon.ico', async ({ page }) => {
+    // the markup is what matters, so each page is fetched rather than visited: a visit from page to page cancels the
+    // last page's late requests (lazy controllers, their imports), which the page guard counts as failed
+    for (const path of demoRoutePaths) {
+        const response = await page.request.get(path);
+        expect(response.status(), path).toBe(path.endsWith('/not-found') ? 404 : 200); // the error page answers 404 on purpose
+        const head = (await response.text()).match(/<head[\s\S]*?<\/head>/i)?.[0] ?? '';
+        expect(head.match(/<link\b[^>]*\brel=["'][^"']*\bicon\b/gi) ?? [], path).toHaveLength(1);
     }
 });
