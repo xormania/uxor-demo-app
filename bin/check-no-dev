@@ -10,7 +10,9 @@ declare(strict_types=1);
  * - installs with `composer install --no-dev`, in production, with the production guard's opt-in and a fresh secret;
  * - checks that no package of `require-dev` is installed, UXor's development package among them;
  * - builds the stylesheet and the compiled assets as production does (tailwind:build --minify, asset-map:compile);
- * - serves public/ and requests the dashboard: it must answer 200, and every stylesheet it links must answer 200 as CSS.
+ * - serves public/ and requests every route the app lists (`bin/console debug:router`) that takes GET: each must answer
+ *   200, the not-found page 404, and every stylesheet and import-map script those pages name must answer 200, as CSS
+ *   and as JavaScript. A route that takes no GET (the sign-out) is not requested, and the output says so.
  *
  * It runs in the app's runtime, like the install check:
  *
@@ -20,8 +22,6 @@ declare(strict_types=1);
  * It reads HEAD, not uncommitted edits, and writes only in a temporary directory, removed at the end unless --keep is
  * given. Exit: 0 passed; 1 failed; 2 could not run (a missing tool, the clone, the server not starting).
  */
-
-const DASHBOARD = '/';
 
 /**
  * The exit status, standard output and standard error of a command, run without a shell. Its output goes to temporary
@@ -258,6 +258,124 @@ function resolve(string $base, string $href): ?string
     return $base.(str_starts_with($href, '/') ? $href : '/'.$href);
 }
 
+/** The one page that must answer 404: the app's not-found page. Every other page must answer 200. */
+const NOT_FOUND = '/not-found';
+
+/**
+ * The routes `debug:router` lists, as requests: each route that takes GET (or any method) and has no parameter, with
+ * the status it must answer. A route that takes no GET is not requested, and a note says so; a GET route with a
+ * parameter fails, since the check has no value to give it.
+ *
+ * @param array<string, array<string, mixed>> $listed
+ * @return array{list<array{string, int}>, list<string>, list<array{kind: string, path: string, detail: string}>}
+ */
+function routeTargets(array $listed): array
+{
+    [$targets, $notes, $problems] = [[], [], []];
+    foreach ($listed as $name => $route) {
+        $path = (string) ($route['path'] ?? '');
+        $methods = strtoupper((string) ($route['method'] ?? 'ANY'));
+        if ('ANY' !== $methods && !in_array('GET', explode('|', $methods), true)) {
+            $notes[] = \sprintf('not requested: %s (%s %s), which takes no GET', $name, $methods, $path);
+            continue;
+        }
+        if (str_contains($path, '{')) {
+            $problems[] = ['kind' => 'route', 'path' => (string) $name, 'detail' => $path.' takes GET and a parameter, and the check has no value to give it'];
+            continue;
+        }
+        $targets[] = [$path, NOT_FOUND === $path ? 404 : 200];
+    }
+    if ([] === $targets && [] === $problems) {
+        $problems[] = ['kind' => 'route', 'path' => 'debug:router', 'detail' => 'lists no route to request'];
+    }
+
+    return [$targets, $notes, $problems];
+}
+
+/** @return list<string> the stylesheets an inline (data:) module links: the href of each, as AssetMapper writes it */
+function inlineStylesheets(string $address): array
+{
+    [$header, $payload] = explode(',', $address, 2) + [1 => ''];
+    $code = str_contains(strtolower($header), ';base64') ? (string) base64_decode($payload, true) : rawurldecode($payload);
+    preg_match_all('/\\bhref\\s*:\\s*(["\'`])(.*?)\\1/s', $code, $matches);
+
+    return array_values(array_unique($matches[2]));
+}
+
+/** @return list<string> every address the document's import map names, in its imports and its scopes, as written */
+function importmapScripts(string $html): array
+{
+    $document = \Dom\HTMLDocument::createFromString($html, LIBXML_NOERROR);
+    $found = [];
+    foreach ($document->querySelectorAll('script[type="importmap"]') as $script) {
+        $map = json_decode((string) $script->textContent, true);
+        $groups = is_array($map) ? [(array) ($map['imports'] ?? []), ...array_values(array_filter((array) ($map['scopes'] ?? []), 'is_array'))] : [];
+        foreach ($groups as $group) {
+            foreach ($group as $address) {
+                if (is_string($address)) {
+                    $found[] = $address;
+                }
+            }
+        }
+    }
+
+    return array_values(array_unique($found));
+}
+
+/**
+ * Each request on the local server: its status as expected, and, for each page that answers so, every stylesheet in its
+ * head (200 as text/css) and every script its import map names (200 as JavaScript). An asset several pages name is
+ * requested once.
+ *
+ * @param list<array{string, int}> $targets
+ * @return list<array{kind: string, path: string, detail: string}>
+ */
+function pageProblems(string $base, array $targets): array
+{
+    [$problems, $assets] = [[], []];
+    foreach ($targets as [$path, $expected]) {
+        [$status, , $body] = fetch($base.$path);
+        if ($expected !== $status) {
+            $problems[] = ['kind' => 'status', 'path' => $path, 'detail' => \sprintf('expected %d, answered %d', $expected, $status)];
+            continue;
+        }
+        $hrefs = stylesheets($body);
+        if ([] === $hrefs) {
+            $problems[] = ['kind' => 'stylesheet', 'path' => $path, 'detail' => 'expected a stylesheet link in the head, found none'];
+        }
+        foreach ($hrefs as $href) {
+            $assets['stylesheet '.$href] ??= ['stylesheet', $href, $path];
+        }
+        foreach (importmapScripts($body) as $address) {
+            if (str_starts_with(strtolower($address), 'data:')) {
+                // an inline module, which nothing requests: AssetMapper writes one for each CSS file a script imports,
+                // and it links that file, a stylesheet the page loads
+                foreach (inlineStylesheets($address) as $href) {
+                    $assets['stylesheet '.$href] ??= ['stylesheet', $href, $path];
+                }
+                continue;
+            }
+            $assets['script '.$address] ??= ['script', $address, $path];
+        }
+    }
+    foreach ($assets as [$kind, $address, $page]) {
+        $url = resolve($base, $address);
+        if (null === $url) {
+            $problems[] = ['kind' => $kind, 'path' => $address, 'detail' => 'named by '.$page.', and not served by the app'];
+            continue;
+        }
+        [$status, $headers] = fetch($url);
+        $type = strtolower((string) headerOf($headers, 'Content-Type'));
+        $media = trim(explode(';', $type)[0]);
+        $wanted = 'stylesheet' === $kind ? ['text/css'] : ['text/javascript', 'application/javascript'];
+        if (200 !== $status || !in_array($media, $wanted, true)) {
+            $problems[] = ['kind' => $kind, 'path' => $address, 'detail' => \sprintf('named by %s: expected 200 as %s, answered %d as "%s"', $page, $wanted[0], $status, $type)];
+        }
+    }
+
+    return $problems;
+}
+
 /** @return array{int, array<int, string>, string} the status, the headers and the body of a GET */
 function fetch(string $url): array
 {
@@ -274,6 +392,8 @@ final class Phase
     public array $problems = [];
     public string $status = 'PASS';
     public string $why = '';
+    /** @var list<string> what a reader of the line must know: what the phase did not request */
+    public array $notes = [];
 
     public function __construct(public readonly string $name)
     {
@@ -307,12 +427,12 @@ final class Phase
 
     public function line(): string
     {
-        return match ($this->status) {
+        return (match ($this->status) {
             'PASS' => 'PASS '.$this->name,
             'FAIL' => \sprintf('FAIL %s: %d problem(s)', $this->name, count($this->problems))
                 .implode('', array_map(static fn (array $p): string => \sprintf("\n  %s  %s: %s", $p['kind'], $p['path'], str_replace("\n", "\n      ", $p['detail'])), $this->problems)),
             default => \sprintf('%s %s: %s', $this->status, $this->name, $this->why),
-        };
+        }).implode('', array_map(static fn (string $note): string => "\n  note: ".$note, $this->notes));
     }
 }
 
@@ -326,13 +446,13 @@ function check(string $root, string $tmp): array
     if (0 !== $status) {
         $install->error('not a Git checkout with a commit: '.$root.' (in the runtime container, a linked worktree\'s Git directory is outside the workspace: use a plain clone)');
 
-        return $skipAll($phases, ['dev-free', 'build', 'dashboard'], 'needs install');
+        return $skipAll($phases, ['dev-free', 'build', 'routes'], 'needs install');
     }
     [$status, , $err] = run(['git', '-c', 'safe.directory=*', 'clone', '--quiet', '--no-checkout', $root, $app], $tmp);
     if (0 !== $status || 0 !== run(['git', '-C', $app, 'checkout', '--quiet', '--detach', trim($head)], $app)[0]) {
         $install->error('could not clone HEAD: '.tail($err, 3));
 
-        return $skipAll($phases, ['dev-free', 'build', 'dashboard'], 'needs install');
+        return $skipAll($phases, ['dev-free', 'build', 'routes'], 'needs install');
     }
     // Production, as a deployment runs it: the guard's opt-in and a secret no file holds
     $env = ['APP_ENV' => 'prod', 'APP_DEBUG' => '0', 'UXOR_DEMO_ALLOW_PRODUCTION' => '1', 'APP_SECRET' => bin2hex(random_bytes(32))];
@@ -340,7 +460,7 @@ function check(string $root, string $tmp): array
     if (0 !== $status) {
         $install->fail('composer', 'composer install --no-dev', \sprintf('exited %d:%s', $status, "\n".tail($out."\n".$err, 15)));
 
-        return $skipAll($phases, ['dev-free', 'build', 'dashboard'], 'needs install');
+        return $skipAll($phases, ['dev-free', 'build', 'routes'], 'needs install');
     }
 
     $phases[] = $devFree = new Phase('dev-free');
@@ -361,10 +481,22 @@ function check(string $root, string $tmp): array
         }
     }
     if ('PASS' !== $build->status) {
-        return $skipAll($phases, ['dashboard'], 'needs build');
+        return $skipAll($phases, ['routes'], 'needs build');
     }
 
-    $phases[] = $dashboard = new Phase('dashboard');
+    $phases[] = $dashboard = new Phase('routes');
+    [$status, $out, $err] = run([PHP_BINARY, 'bin/console', 'debug:router', '--format=json', '--no-interaction'], $app, $env, 120);
+    $listed = json_decode($out, true);
+    if (0 !== $status || !is_array($listed)) {
+        $dashboard->error(\sprintf('bin/console debug:router exited %d without a JSON list: %s', $status, tail($out."\n".$err, 5)));
+
+        return $phases;
+    }
+    [$targets, $notes, $problems] = routeTargets($listed);
+    $dashboard->notes = $notes;
+    foreach ($problems as $p) {
+        $dashboard->fail($p['kind'], $p['path'], $p['detail']);
+    }
     $probe = stream_socket_server('tcp://127.0.0.1:0');
     $port = (int) substr(strrchr((string) stream_socket_get_name($probe, false), ':'), 1);
     fclose($probe);
@@ -388,27 +520,8 @@ function check(string $root, string $tmp): array
 
             return $phases;
         }
-        [$status, $headers, $body] = fetch($base.DASHBOARD);
-        if (200 !== $status) {
-            $dashboard->fail('status', 'GET '.DASHBOARD, \sprintf('expected 200, answered %d', $status));
-
-            return $phases;
-        }
-        $hrefs = stylesheets($body);
-        if ([] === $hrefs) {
-            $dashboard->fail('stylesheet', 'GET '.DASHBOARD, 'expected a stylesheet link in the head, found none');
-        }
-        foreach ($hrefs as $href) {
-            $url = resolve($base, $href);
-            if (null === $url) {
-                $dashboard->fail('stylesheet', $href, 'is not served by the app');
-                continue;
-            }
-            [$status, $headers] = fetch($url);
-            $type = (string) headerOf($headers, 'Content-Type');
-            if (200 !== $status || !str_starts_with(strtolower($type), 'text/css')) {
-                $dashboard->fail('stylesheet', $href, \sprintf('expected 200 as text/css, answered %d as "%s"', $status, $type));
-            }
+        foreach (pageProblems($base, $targets) as $p) {
+            $dashboard->fail($p['kind'], $p['path'], $p['detail']);
         }
     } finally {
         proc_terminate($server);
@@ -454,6 +567,71 @@ function selfTest(): int
     $expect('a child writing 300 KB to standard error ends with its result', [$ended, json_decode($printed, true)], [true, [0, 'done', 300000]]);
     [$ended, $printed] = probe('stall', 15);
     $expect('a child that does not end is stopped at its bound', [$ended, json_decode($printed, true)], [true, [124, true, true]]);
+
+    // the routes phase: the routes debug:router lists, as requests
+    $expect('routes: each GET route, the not-found page for 404', routeTargets([
+        'app_demo' => ['path' => '/', 'method' => 'GET'], 'app_demo_login' => ['path' => '/login', 'method' => 'GET|POST'],
+        'app_demo_not_found' => ['path' => '/not-found', 'method' => 'GET'], 'any' => ['path' => '/any', 'method' => 'ANY'],
+    ]), [[['/', 200], ['/login', 200], ['/not-found', 404], ['/any', 200]], [], []]);
+    $expect('routes: a route that takes no GET is not requested, and said so', routeTargets([
+        'app_demo' => ['path' => '/', 'method' => 'GET'], 'app_demo_logout' => ['path' => '/logout', 'method' => 'POST'],
+    ]), [[['/', 200]], ['not requested: app_demo_logout (POST /logout), which takes no GET'], []]);
+    [, , $problems] = routeTargets(['app_demo' => ['path' => '/', 'method' => 'GET'], 'item' => ['path' => '/item/{id}', 'method' => 'GET']]);
+    $expect('routes: a GET route with a parameter fails, named', array_map(static fn (array $p): string => $p['kind'].' '.$p['path'], $problems), ['route item']);
+    [, , $problems] = routeTargets([]);
+    $expect('routes: no route to request fails', array_map(static fn (array $p): string => $p['kind'].' '.$p['path'], $problems), ['route debug:router']);
+    $expect('the import map\'s scripts, in its imports and scopes', importmapScripts('<html><head><script type="importmap">{"imports":{"app":"/assets/app-1.js","b":"/assets/b-1.js"},"scopes":{"/assets/":{"c":"/assets/c-1.js"}}}</script></head></html>'), ['/assets/app-1.js', '/assets/b-1.js', '/assets/c-1.js']);
+
+    // the requests, over a fake app on loopback that answers each path as the case's plan says
+    $site = sys_get_temp_dir().'/no-dev-pages-'.bin2hex(random_bytes(6));
+    mkdir($site);
+    file_put_contents($site.'/router.php', <<<'ROUTER'
+        <?php
+        $plan = json_decode((string) file_get_contents(__DIR__.'/plan.json'), true);
+        [$status, $type, $body] = $plan[(string) parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH)] ?? [404, 'text/html', 'not found'];
+        http_response_code($status);
+        header('Content-Type: '.$type);
+        echo $body;
+        ROUTER);
+    $probe = stream_socket_server('tcp://127.0.0.1:0');
+    $port = (int) substr(strrchr((string) stream_socket_get_name($probe, false), ':'), 1);
+    fclose($probe);
+    $server = proc_open([PHP_BINARY, '-S', '127.0.0.1:'.$port, '-t', $site, $site.'/router.php'], [0 => ['pipe', 'r'], 1 => ['file', '/dev/null', 'a'], 2 => ['file', '/dev/null', 'a']], $pipes);
+    try {
+        for ($i = 0; $i < 100 && false === ($socket = @fsockopen('127.0.0.1', $port, $errno, $errstr, 0.2)); ++$i) {
+            usleep(100_000);
+        }
+        if (is_resource($socket ?? null)) {
+            fclose($socket);
+        }
+        $head = '<link rel="stylesheet" href="/assets/styles/app-1.css"><script type="importmap">{"imports":{"app":"/assets/app-1.js"}}</script>';
+        $page = static fn (string $head): string => '<!DOCTYPE html><html><head><title>x</title>'.$head.'</head><body>x</body></html>';
+        $good = [
+            '/' => [200, 'text/html', $page($head)], '/login' => [200, 'text/html', $page($head)], '/not-found' => [404, 'text/html', $page($head)],
+            '/assets/styles/app-1.css' => [200, 'text/css', 'a{}'], '/assets/app-1.js' => [200, 'text/javascript; charset=UTF-8', ''],
+        ];
+        $pages = static function (array $changes) use ($site, $port, $good): array {
+            file_put_contents($site.'/plan.json', json_encode(array_replace($good, $changes)));
+
+            return array_map(static fn (array $p): string => $p['kind'].' '.$p['path'], pageProblems('http://127.0.0.1:'.$port, [['/', 200], ['/login', 200], ['/not-found', 404]]));
+        };
+        $expect('pages: every page, stylesheet and import-map script answering passes', $pages([]), []);
+        $expect('pages: a page answering otherwise fails, named', $pages(['/login' => [500, 'text/html', 'error']]), ['status /login']);
+        $expect('pages: a not-found page answering 200 fails', $pages(['/not-found' => [200, 'text/html', $page($head)]]), ['status /not-found']);
+        $expect('pages: an inner page that names no stylesheet fails, named', $pages(['/login' => [200, 'text/html', $page('<script type="importmap">{"imports":{"app":"/assets/app-1.js"}}</script>')]]), ['stylesheet /login']);
+        $expect('pages: an inner page\'s own import-map script is requested', $pages(['/login' => [200, 'text/html', $page('<link rel="stylesheet" href="/assets/styles/app-1.css"><script type="importmap">{"imports":{"app":"/assets/app-1.js","login":"/assets/login-1.js"}}</script>')]]), ['script /assets/login-1.js']);
+        $expect('pages: a stylesheet answering 404 as CSS fails', $pages(['/assets/styles/app-1.css' => [404, 'text/css', '']]), ['stylesheet /assets/styles/app-1.css']);
+        $expect('pages: a stylesheet answering as text fails', $pages(['/assets/styles/app-1.css' => [200, 'text/plain', 'a{}']]), ['stylesheet /assets/styles/app-1.css']);
+        $expect('pages: an import-map script answering 404 as JavaScript fails', $pages(['/assets/app-1.js' => [404, 'text/javascript', '']]), ['script /assets/app-1.js']);
+        $expect('pages: an import-map script answering as HTML fails', $pages(['/assets/app-1.js' => [200, 'text/html', '']]), ['script /assets/app-1.js']);
+        $inline = '<link rel="stylesheet" href="/assets/styles/app-1.css"><script type="importmap">{"imports":{"app":"/assets/app-1.js","a.css":"data:application/javascript,","b.css":"data:application/javascript,document.head.appendChild(Object.assign(document.createElement(`link`),{rel:`stylesheet`,href:`/assets/vendor/b-1.css`}))"}}</script>';
+        $expect('pages: an inline module is not requested, and the stylesheet it links answers', $pages(['/' => [200, 'text/html', $page($inline)], '/assets/vendor/b-1.css' => [200, 'text/css', 'b{}']]), []);
+        $expect('pages: a stylesheet an inline module links that does not answer fails', $pages(['/' => [200, 'text/html', $page($inline)]]), ['stylesheet /assets/vendor/b-1.css']);
+    } finally {
+        proc_terminate($server);
+        proc_close($server);
+        removeTree($site);
+    }
 
     $expect('a status line', statusOf(['HTTP/1.1 404 Not Found', 'Content-Type: text/html']), 404);
     $expect('no response', statusOf([]), 0);
