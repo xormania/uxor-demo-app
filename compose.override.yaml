@@ -1,0 +1,28 @@
+# Development environment override
+services:
+  php:
+    image: ${IMAGES_PREFIX:-}uxor-demo-app-php-dev
+    build:
+      context: .
+      target: frankenphp_dev
+    volumes:
+      - ./:/app
+      - ./frankenphp/Caddyfile:/etc/frankenphp/Caddyfile:ro
+      - ./frankenphp/conf.d/20-app.dev.ini:/usr/local/etc/php/app.conf.d/20-app.dev.ini:ro
+      # Keep var/ off the bind-mount for faster I/O on Mac/Windows; comment to inspect from the host.
+      - /app/var
+    environment:
+      FRANKENPHP_WORKER_CONFIG: watch
+      # Off by default: in develop mode Xdebug aborts call stacks deeper than 512 frames, which concurrent browser
+      # tests reach (UXor's test host found this). Set XDEBUG_MODE=debug or develop on `docker compose up` to use it.
+      XDEBUG_MODE: "${XDEBUG_MODE:-off}"
+      APP_ENV: "${APP_ENV:-dev}"
+    extra_hosts:
+      # Ensure that host.docker.internal is correctly defined on Linux
+      - host.docker.internal:host-gateway
+    tty: true
+    # The image's HEALTHCHECK, probed every second while the app starts, so `docker compose up --wait` returns about
+    # when the server answers (start_period restates the image's 60 s, which Compose requires beside start_interval)
+    healthcheck:
+      start_period: 60s
+      start_interval: 1s
