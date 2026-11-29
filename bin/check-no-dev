@@ -1,0 +1,330 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+/*
+ * The production boot check (work order A-INS7): every package a page needs at run time is in `require`, so the app
+ * boots and renders without its development packages. In a temporary clone of HEAD it:
+ *
+ * - installs with `composer install --no-dev`, in production, with the production guard's opt-in and a fresh secret;
+ * - checks that no package of `require-dev` is installed, UXor's development package among them;
+ * - builds the stylesheet and the compiled assets as production does (tailwind:build --minify, asset-map:compile);
+ * - serves public/ and requests the dashboard: it must answer 200, and every stylesheet it links must answer 200 as CSS.
+ *
+ * It runs in the app's runtime, like the install check:
+ *
+ *     docker compose run --rm --no-deps --entrypoint php php bin/check-no-dev [--keep]
+ *     docker compose run --rm --no-deps --entrypoint php php bin/check-no-dev --self-test
+ *
+ * It reads HEAD, not uncommitted edits, and writes only in a temporary directory, removed at the end unless --keep is
+ * given. Exit: 0 passed; 1 failed; 2 could not run (a missing tool, the clone, the server not starting).
+ */
+
+const DASHBOARD = '/';
+
+/** @return array{int, string, string} */
+function run(array $command, string $cwd, array $env = []): array
+{
+    $pipes = [];
+    $process = proc_open($command, [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, $cwd, [] === $env ? null : $env + getenv());
+    if (!is_resource($process)) {
+        return [127, '', 'could not start '.$command[0]];
+    }
+    fclose($pipes[0]);
+    $out = (string) stream_get_contents($pipes[1]);
+    $err = (string) stream_get_contents($pipes[2]);
+    fclose($pipes[1]);
+    fclose($pipes[2]);
+
+    return [proc_close($process), $out, $err];
+}
+
+function tail(string $text, int $lines = 20): string
+{
+    return implode("\n", array_slice(explode("\n", rtrim($text)), -$lines));
+}
+
+function removeTree(string $path): void
+{
+    if (is_link($path) || is_file($path)) {
+        unlink($path);
+
+        return;
+    }
+    if (!is_dir($path)) {
+        return;
+    }
+    foreach (scandir($path) ?: [] as $name) {
+        if ('.' !== $name && '..' !== $name) {
+            removeTree($path.'/'.$name);
+        }
+    }
+    rmdir($path);
+}
+
+/** The status code of an HTTP response's first header line, or 0 when there is none. */
+function statusOf(array $headers): int
+{
+    return preg_match('#^HTTP/\S+\s+(\d{3})#', (string) ($headers[0] ?? ''), $match) ? (int) $match[1] : 0;
+}
+
+/** A header's value, by name, from the last response in $headers (after any redirect). */
+function headerOf(array $headers, string $name): ?string
+{
+    $value = null;
+    foreach ($headers as $line) {
+        if (str_starts_with((string) $line, 'HTTP/')) {
+            $value = null;
+        } elseif (preg_match('/^'.preg_quote($name, '/').':\s*(.*)$/i', (string) $line, $match)) {
+            $value = trim($match[1]);
+        }
+    }
+
+    return $value;
+}
+
+/** @return list<string> the href of every stylesheet link in the document's head, as written */
+function stylesheets(string $html): array
+{
+    $document = \Dom\HTMLDocument::createFromString($html, LIBXML_NOERROR);
+    $hrefs = [];
+    foreach ($document->querySelectorAll('head link[rel~="stylesheet"][href]') as $link) {
+        $hrefs[] = (string) $link->getAttribute('href');
+    }
+
+    return $hrefs;
+}
+
+/** A link's address on the local server: an absolute path or URL on that server, or a path relative to the page. */
+function resolve(string $base, string $href): ?string
+{
+    if (preg_match('#^[a-z][a-z0-9+.-]*:#i', $href) || str_starts_with($href, '//')) {
+        return str_starts_with($href, $base.'/') ? $href : null;
+    }
+
+    return $base.(str_starts_with($href, '/') ? $href : '/'.$href);
+}
+
+/** @return array{int, array<int, string>, string} the status, the headers and the body of a GET */
+function fetch(string $url): array
+{
+    $context = stream_context_create(['http' => ['method' => 'GET', 'ignore_errors' => true, 'timeout' => 30, 'follow_location' => 0]]);
+    $body = @file_get_contents($url, false, $context);
+    $headers = $http_response_header ?? [];
+
+    return [statusOf($headers), $headers, false === $body ? '' : $body];
+}
+
+final class Phase
+{
+    /** @var list<array{kind: string, path: string, detail: string}> */
+    public array $problems = [];
+    public string $status = 'PASS';
+    public string $why = '';
+
+    public function __construct(public readonly string $name)
+    {
+    }
+
+    public function error(string $why): self
+    {
+        $this->status = 'ERROR';
+        $this->why = $why;
+
+        return $this;
+    }
+
+    public function skip(string $why): self
+    {
+        $this->status = 'SKIP';
+        $this->why = $why;
+
+        return $this;
+    }
+
+    public function fail(string $kind, string $path, string $detail): self
+    {
+        $this->problems[] = ['kind' => $kind, 'path' => $path, 'detail' => $detail];
+        if ('PASS' === $this->status) {
+            $this->status = 'FAIL';
+        }
+
+        return $this;
+    }
+
+    public function line(): string
+    {
+        return match ($this->status) {
+            'PASS' => 'PASS '.$this->name,
+            'FAIL' => \sprintf('FAIL %s: %d problem(s)', $this->name, count($this->problems))
+                .implode('', array_map(static fn (array $p): string => \sprintf("\n  %s  %s: %s", $p['kind'], $p['path'], str_replace("\n", "\n      ", $p['detail'])), $this->problems)),
+            default => \sprintf('%s %s: %s', $this->status, $this->name, $this->why),
+        };
+    }
+}
+
+function check(string $root, string $tmp): array
+{
+    $skipAll = static fn (array $phases, array $names, string $why): array => [...$phases, ...array_map(static fn (string $name): Phase => (new Phase($name))->skip($why), $names)];
+    $phases = [];
+    $phases[] = $install = new Phase('install');
+    $app = $tmp.'/app';
+    [$status, $head, $err] = run(['git', '-c', 'safe.directory=*', '-C', $root, 'rev-parse', '--verify', 'HEAD^{commit}'], $root);
+    if (0 !== $status) {
+        $install->error('not a Git checkout with a commit: '.$root.' (in the runtime container, a linked worktree\'s Git directory is outside the workspace: use a plain clone)');
+
+        return $skipAll($phases, ['dev-free', 'build', 'dashboard'], 'needs install');
+    }
+    [$status, , $err] = run(['git', '-c', 'safe.directory=*', 'clone', '--quiet', '--no-checkout', $root, $app], $tmp);
+    if (0 !== $status || 0 !== run(['git', '-C', $app, 'checkout', '--quiet', '--detach', trim($head)], $app)[0]) {
+        $install->error('could not clone HEAD: '.tail($err, 3));
+
+        return $skipAll($phases, ['dev-free', 'build', 'dashboard'], 'needs install');
+    }
+    // Production, as a deployment runs it: the guard's opt-in and a secret no file holds
+    $env = ['APP_ENV' => 'prod', 'APP_DEBUG' => '0', 'UXOR_DEMO_ALLOW_PRODUCTION' => '1', 'APP_SECRET' => bin2hex(random_bytes(32))];
+    [$status, $out, $err] = run(['composer', 'install', '--no-dev', '--no-interaction', '--no-progress', '--optimize-autoloader'], $app, $env);
+    if (0 !== $status) {
+        $install->fail('composer', 'composer install --no-dev', \sprintf('exited %d:%s', $status, "\n".tail($out."\n".$err, 15)));
+
+        return $skipAll($phases, ['dev-free', 'build', 'dashboard'], 'needs install');
+    }
+
+    $phases[] = $devFree = new Phase('dev-free');
+    $manifest = json_decode((string) file_get_contents($app.'/composer.json'), true);
+    $installedJson = json_decode((string) @file_get_contents($app.'/vendor/composer/installed.json'), true);
+    $installed = array_column(is_array($installedJson) ? ($installedJson['packages'] ?? $installedJson) : [], 'name');
+    foreach (array_keys((array) ($manifest['require-dev'] ?? [])) as $package) {
+        if (in_array($package, $installed, true)) {
+            $devFree->fail('dev-package', $package, 'is in require-dev, and the --no-dev install installed it');
+        }
+    }
+
+    $phases[] = $build = new Phase('build');
+    foreach ([['tailwind:build', '--minify'], ['asset-map:compile']] as $command) {
+        [$status, $out, $err] = run([PHP_BINARY, 'bin/console', ...$command, '--no-interaction'], $app, $env);
+        if (0 !== $status) {
+            $build->fail('build', 'bin/console '.implode(' ', $command), \sprintf('exited %d:%s', $status, "\n".tail($out."\n".$err, 15)));
+        }
+    }
+    if ('PASS' !== $build->status) {
+        return $skipAll($phases, ['dashboard'], 'needs build');
+    }
+
+    $phases[] = $dashboard = new Phase('dashboard');
+    $probe = stream_socket_server('tcp://127.0.0.1:0');
+    $port = (int) substr(strrchr((string) stream_socket_get_name($probe, false), ':'), 1);
+    fclose($probe);
+    $base = 'http://127.0.0.1:'.$port;
+    // PHP's built-in server passes the process environment to the app only with this variables_order
+    $log = $tmp.'/server.log';
+    $server = proc_open([PHP_BINARY, '-d', 'variables_order=EGPCS', '-S', '127.0.0.1:'.$port, '-t', 'public'], [0 => ['pipe', 'r'], 1 => ['file', $log, 'a'], 2 => ['file', $log, 'a']], $pipes, $app, $env + getenv());
+    try {
+        $ready = false;
+        for ($i = 0; $i < 100 && !$ready; ++$i) {
+            $socket = @fsockopen('127.0.0.1', $port, $errno, $errstr, 0.2);
+            if (false !== $socket) {
+                fclose($socket);
+                $ready = true;
+            } else {
+                usleep(100_000);
+            }
+        }
+        if (!$ready) {
+            $dashboard->error('the server did not start: '.tail((string) @file_get_contents($log), 5));
+
+            return $phases;
+        }
+        [$status, $headers, $body] = fetch($base.DASHBOARD);
+        if (200 !== $status) {
+            $dashboard->fail('status', 'GET '.DASHBOARD, \sprintf('expected 200, answered %d', $status));
+
+            return $phases;
+        }
+        $hrefs = stylesheets($body);
+        if ([] === $hrefs) {
+            $dashboard->fail('stylesheet', 'GET '.DASHBOARD, 'expected a stylesheet link in the head, found none');
+        }
+        foreach ($hrefs as $href) {
+            $url = resolve($base, $href);
+            if (null === $url) {
+                $dashboard->fail('stylesheet', $href, 'is not served by the app');
+                continue;
+            }
+            [$status, $headers] = fetch($url);
+            $type = (string) headerOf($headers, 'Content-Type');
+            if (200 !== $status || !str_starts_with(strtolower($type), 'text/css')) {
+                $dashboard->fail('stylesheet', $href, \sprintf('expected 200 as text/css, answered %d as "%s"', $status, $type));
+            }
+        }
+    } finally {
+        proc_terminate($server);
+        proc_close($server);
+    }
+
+    return $phases;
+}
+
+/** The parsing on fixtures, offline. */
+function selfTest(): int
+{
+    $failures = [];
+    $cases = 0;
+    $expect = static function (string $case, mixed $actual, mixed $expected) use (&$failures, &$cases): void {
+        ++$cases;
+        if ($actual !== $expected) {
+            $failures[] = \sprintf("%s\n    expected %s\n    actual   %s", $case, json_encode($expected), json_encode($actual));
+        }
+    };
+    $expect('a status line', statusOf(['HTTP/1.1 404 Not Found', 'Content-Type: text/html']), 404);
+    $expect('no response', statusOf([]), 0);
+    $expect('the last response\'s header', headerOf(['HTTP/1.1 301 Moved', 'Content-Type: text/html', 'HTTP/1.1 200 OK', 'content-type: text/css; charset=UTF-8'], 'Content-Type'), 'text/css; charset=UTF-8');
+    $expect('a header the last response lacks', headerOf(['HTTP/1.1 301 Moved', 'Content-Type: text/html', 'HTTP/1.1 200 OK'], 'Content-Type'), null);
+    $page = '<!DOCTYPE html><html><head><link rel="preload" href="/a.js"><link rel="stylesheet" href="/assets/styles/app-1a2b.css">'
+        .'<link rel="alternate stylesheet" href="dark.css"></head><body><link rel="stylesheet" href="/late.css"></body></html>';
+    $expect('the stylesheets in the head', stylesheets($page), ['/assets/styles/app-1a2b.css', 'dark.css']);
+    $expect('a page without one', stylesheets('<html><head><title>x</title></head></html>'), []);
+    $expect('an absolute path', resolve('http://127.0.0.1:8000', '/assets/app.css'), 'http://127.0.0.1:8000/assets/app.css');
+    $expect('a relative path', resolve('http://127.0.0.1:8000', 'styles/app.css'), 'http://127.0.0.1:8000/styles/app.css');
+    $expect('another origin', resolve('http://127.0.0.1:8000', 'https://cdn.example/app.css'), null);
+    $expect('a protocol-relative address', resolve('http://127.0.0.1:8000', '//cdn.example/app.css'), null);
+
+    foreach ($failures as $failure) {
+        echo 'FAIL self-test: ', $failure, "\n";
+    }
+    echo [] === $failures ? \sprintf("PASS self-test: %d cases\n", $cases) : \sprintf("self-test: %d of %d cases failed\n", count($failures), $cases);
+
+    return [] === $failures ? 0 : 1;
+}
+
+$options = getopt('', ['keep', 'self-test']);
+if (isset($options['self-test'])) {
+    exit(selfTest());
+}
+$root = dirname(__DIR__);
+$tmp = sys_get_temp_dir().'/uxor-no-dev-check-'.bin2hex(random_bytes(6));
+mkdir($tmp, 0700);
+try {
+    $phases = check($root, $tmp);
+} finally {
+    if (isset($options['keep'])) {
+        echo 'Kept: ', $tmp, "\n";
+    } else {
+        removeTree($tmp);
+    }
+}
+foreach ($phases as $phase) {
+    echo $phase->line(), "\n";
+}
+$statuses = array_map(static fn (Phase $phase): string => $phase->status, $phases);
+if (in_array('ERROR', $statuses, true)) {
+    echo "production boot check: could not run\n";
+    exit(2);
+}
+if (in_array('FAIL', $statuses, true)) {
+    echo "production boot check: failed\n";
+    exit(1);
+}
+echo "production boot check: passed\n";
+exit(0);
