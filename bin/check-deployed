@@ -1,0 +1,136 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+/*
+ * The check after a deployment of the static tour (work order A-PUB3). The site's index and one inner page must each
+ * answer 200 and carry the static copy's notice. The index is the dashboard, on the app layout, where the notice sits
+ * beside the sidebar; the inner page is the sign-in page, on the auth layout, where it opens the page.
+ *
+ *     php bin/check-deployed https://xormania.github.io/uxor-demo-app/
+ *     php bin/check-deployed --self-test        # against three fake sites served on this machine's loopback
+ *
+ * Exit: 0 both pages answer with the notice; 1 a page does not (no answer counts as a failure); 2 bad usage.
+ */
+
+const NOTICE = 'A static copy of the demo application';
+const INNER = 'login/';
+
+/** @return array{int, string} the status and body of a GET, following no redirect; 0 when nothing answered */
+function fetch(string $url): array
+{
+    $context = stream_context_create(['http' => ['method' => 'GET', 'ignore_errors' => true, 'timeout' => 30, 'follow_location' => 0, 'header' => "Cache-Control: no-cache\r\n"]]);
+    $body = @file_get_contents($url, false, $context);
+    $headers = $http_response_header ?? [];
+    $status = preg_match('#^HTTP/\S+\s+(\d{3})#', (string) ($headers[0] ?? ''), $match) ? (int) $match[1] : 0;
+
+    return [$status, false === $body ? '' : $body];
+}
+
+/** @return list<array{kind: string, path: string, detail: string}> */
+function siteProblems(string $site): array
+{
+    $problems = [];
+    foreach (['' => 'the index', INNER => 'an inner page'] as $path => $what) {
+        [$status, $body] = fetch($site.$path);
+        $url = $site.$path;
+        if (200 !== $status) {
+            $problems[] = ['kind' => 'status', 'path' => $url, 'detail' => \sprintf('%s: expected 200, %s', $what, 0 === $status ? 'nothing answered' : 'answered '.$status)];
+        } elseif (!str_contains($body, NOTICE)) {
+            $problems[] = ['kind' => 'notice', 'path' => $url, 'detail' => \sprintf('%s answered 200 without the notice "%s"', $what, NOTICE)];
+        }
+    }
+
+    return $problems;
+}
+
+function report(array $problems): int
+{
+    foreach ($problems as $p) {
+        echo \sprintf("  %s  %s: %s\n", $p['kind'], $p['path'], $p['detail']);
+    }
+    echo [] === $problems ? "deployed site check: passed\n" : \sprintf("deployed site check: failed (%d problems)\n", count($problems));
+
+    return [] === $problems ? 0 : 1;
+}
+
+/** Three fake sites on loopback, each a directory served by PHP's built-in server: good, no index, no notice. */
+function selfTest(): int
+{
+    $failures = [];
+    $cases = 0;
+    $tmp = sys_get_temp_dir().'/app-deployed-self-'.bin2hex(random_bytes(6));
+    $page = static fn (string $body): string => "<!DOCTYPE html><html><head><title>x — xor</title></head><body>$body</body></html>";
+    $notice = '<div>'.NOTICE.': its forms do not submit. <a href="https://xormania.github.io/uxor/">Back to the gallery</a></div>';
+    $sites = [
+        'good' => ['index.html' => $page($notice.'<main id="main">Dashboard</main>'), 'login/index.html' => $page($notice.'Sign in')],
+        'no-index' => ['login/index.html' => $page($notice.'Sign in')],
+        'no-notice' => ['index.html' => $page('<main id="main">Dashboard</main>'), 'login/index.html' => $page('Sign in')],
+    ];
+    $expected = [
+        'good' => [],
+        'no-index' => ['status /'],
+        'no-notice' => ['notice /', 'notice /login/'],
+    ];
+    $servers = [];
+    try {
+        foreach ($sites as $name => $files) {
+            foreach ($files as $file => $content) {
+                @mkdir(dirname($tmp.'/'.$name.'/'.$file), 0777, true);
+                file_put_contents($tmp.'/'.$name.'/'.$file, $content);
+            }
+            $probe = stream_socket_server('tcp://127.0.0.1:0');
+            $port = (int) substr(strrchr((string) stream_socket_get_name($probe, false), ':'), 1);
+            fclose($probe);
+            $servers[$name] = [proc_open([PHP_BINARY, '-S', '127.0.0.1:'.$port, '-t', $tmp.'/'.$name], [0 => ['pipe', 'r'], 1 => ['file', '/dev/null', 'a'], 2 => ['file', '/dev/null', 'a']], $pipes), $port];
+        }
+        foreach ($servers as $name => [, $port]) {
+            for ($i = 0; $i < 100 && false === ($socket = @fsockopen('127.0.0.1', $port, $errno, $errstr, 0.2)); ++$i) {
+                usleep(100_000);
+            }
+            if (is_resource($socket ?? null)) {
+                fclose($socket);
+            }
+            ++$cases;
+            $site = 'http://127.0.0.1:'.$port.'/';
+            $actual = array_map(static fn (array $p): string => $p['kind'].' '.substr($p['path'], strlen($site) - 1), siteProblems($site));
+            if ($actual !== $expected[$name]) {
+                $failures[] = \sprintf("the %s site\n    expected %s\n    actual   %s", $name, json_encode($expected[$name]), json_encode($actual));
+            }
+        }
+        ++$cases;
+        [$status] = fetch('http://127.0.0.1:9/');
+        if (0 !== $status) {
+            $failures[] = 'a site that does not answer: expected status 0, got '.$status;
+        }
+    } finally {
+        foreach ($servers as [$server]) {
+            proc_terminate($server);
+            proc_close($server);
+        }
+        if (is_dir($tmp)) {
+            foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($tmp, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::CHILD_FIRST) as $item) {
+                $item->isDir() ? rmdir((string) $item) : unlink((string) $item);
+            }
+            rmdir($tmp);
+        }
+    }
+    foreach ($failures as $failure) {
+        echo 'FAIL self-test: ', $failure, "\n";
+    }
+    echo [] === $failures ? \sprintf("PASS self-test: %d cases\n", $cases) : \sprintf("self-test: %d of %d cases failed\n", count($failures), $cases);
+
+    return [] === $failures ? 0 : 1;
+}
+
+$options = getopt('', ['self-test'], $rest);
+if (isset($options['self-test'])) {
+    exit(selfTest());
+}
+$site = $argv[$rest] ?? null;
+if (!is_string($site) || !preg_match('#^https?://[^/\s]+(/[^\s]*)?$#', $site)) {
+    fwrite(STDERR, "Usage: php bin/check-deployed <site address, e.g. https://xormania.github.io/uxor-demo-app/>\n");
+    exit(2);
+}
+exit(report(siteProblems(rtrim($site, '/').'/')));
