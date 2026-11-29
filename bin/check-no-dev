@@ -20,7 +20,9 @@ declare(strict_types=1);
  *     docker compose run --rm --no-deps --entrypoint php php bin/check-no-dev --self-test
  *
  * It reads HEAD, not uncommitted edits, and writes only in a temporary directory, removed at the end unless --keep is
- * given. Exit: 0 passed; 1 failed; 2 could not run (a missing tool, the clone, the server not starting).
+ * given. Every step has a bound, a multiple of its time on a healthy run (see GIT_BOUND and those after it): a step
+ * past its bound is stopped and named. Exit: 0 passed; 1 failed; 2 could not run (a missing tool, the clone, the server
+ * not starting).
  */
 
 /**
@@ -262,6 +264,17 @@ function resolve(string $base, string $href): ?string
 const NOT_FOUND = '/not-found';
 
 /**
+ * Each step's bound, in seconds: a multiple of the step's time on a healthy run (measured in the runtime, 29 Nov: each
+ * git step and the asset compile under 0.1 s, composer install 2.7 s, tailwind:build 8.2 s with its binary's download,
+ * each request under 0.15 s). A step past its bound is stopped and named.
+ */
+const GIT_BOUND = 60;
+const COMPOSER_BOUND = 300;
+const BUILD_BOUNDS = ['tailwind:build' => 120, 'asset-map:compile' => 60];
+const ROUTER_BOUND = 30;
+const REQUEST_BOUND = 5;
+
+/**
  * The routes `debug:router` lists, as requests: each route that takes GET (or any method) and has no parameter, with
  * the status it must answer. A route that takes no GET is not requested, and a note says so; a GET route with a
  * parameter fails, since the check has no value to give it.
@@ -336,7 +349,7 @@ function pageProblems(string $base, array $targets): array
     foreach ($targets as [$path, $expected]) {
         [$status, , $body] = fetch($base.$path);
         if ($expected !== $status) {
-            $problems[] = ['kind' => 'status', 'path' => $path, 'detail' => \sprintf('expected %d, answered %d', $expected, $status)];
+            $problems[] = ['kind' => 'status', 'path' => $path, 'detail' => 0 === $status ? \sprintf('expected %d, nothing answered within %d s', $expected, REQUEST_BOUND) : \sprintf('expected %d, answered %d', $expected, $status)];
             continue;
         }
         $hrefs = stylesheets($body);
@@ -369,7 +382,7 @@ function pageProblems(string $base, array $targets): array
         $media = trim(explode(';', $type)[0]);
         $wanted = 'stylesheet' === $kind ? ['text/css'] : ['text/javascript', 'application/javascript'];
         if (200 !== $status || !in_array($media, $wanted, true)) {
-            $problems[] = ['kind' => $kind, 'path' => $address, 'detail' => \sprintf('named by %s: expected 200 as %s, answered %d as "%s"', $page, $wanted[0], $status, $type)];
+            $problems[] = ['kind' => $kind, 'path' => $address, 'detail' => 0 === $status ? \sprintf('named by %s: expected 200 as %s, nothing answered within %d s', $page, $wanted[0], REQUEST_BOUND) : \sprintf('named by %s: expected 200 as %s, answered %d as "%s"', $page, $wanted[0], $status, $type)];
         }
     }
 
@@ -379,7 +392,7 @@ function pageProblems(string $base, array $targets): array
 /** @return array{int, array<int, string>, string} the status, the headers and the body of a GET */
 function fetch(string $url): array
 {
-    $context = stream_context_create(['http' => ['method' => 'GET', 'ignore_errors' => true, 'timeout' => 30, 'follow_location' => 0]]);
+    $context = stream_context_create(['http' => ['method' => 'GET', 'ignore_errors' => true, 'timeout' => REQUEST_BOUND, 'follow_location' => 0]]);
     $body = @file_get_contents($url, false, $context);
     $headers = $http_response_header ?? [];
 
@@ -442,21 +455,21 @@ function check(string $root, string $tmp): array
     $phases = [];
     $phases[] = $install = new Phase('install');
     $app = $tmp.'/app';
-    [$status, $head, $err] = run(['git', '-c', 'safe.directory=*', '-C', $root, 'rev-parse', '--verify', 'HEAD^{commit}'], $root);
+    [$status, $head, $err] = run(['git', '-c', 'safe.directory=*', '-C', $root, 'rev-parse', '--verify', 'HEAD^{commit}'], $root, [], GIT_BOUND);
     if (0 !== $status) {
         $install->error('not a Git checkout with a commit: '.$root.' (in the runtime container, a linked worktree\'s Git directory is outside the workspace: use a plain clone)');
 
         return $skipAll($phases, ['dev-free', 'build', 'routes'], 'needs install');
     }
-    [$status, , $err] = run(['git', '-c', 'safe.directory=*', 'clone', '--quiet', '--no-checkout', $root, $app], $tmp);
-    if (0 !== $status || 0 !== run(['git', '-C', $app, 'checkout', '--quiet', '--detach', trim($head)], $app)[0]) {
+    [$status, , $err] = run(['git', '-c', 'safe.directory=*', 'clone', '--quiet', '--no-checkout', $root, $app], $tmp, [], GIT_BOUND);
+    if (0 !== $status || 0 !== run(['git', '-C', $app, 'checkout', '--quiet', '--detach', trim($head)], $app, [], GIT_BOUND)[0]) {
         $install->error('could not clone HEAD: '.tail($err, 3));
 
         return $skipAll($phases, ['dev-free', 'build', 'routes'], 'needs install');
     }
     // Production, as a deployment runs it: the guard's opt-in and a secret no file holds
     $env = ['APP_ENV' => 'prod', 'APP_DEBUG' => '0', 'UXOR_DEMO_ALLOW_PRODUCTION' => '1', 'APP_SECRET' => bin2hex(random_bytes(32))];
-    [$status, $out, $err] = run(['composer', 'install', '--no-dev', '--no-interaction', '--no-progress', '--optimize-autoloader'], $app, $env, 900);
+    [$status, $out, $err] = run(['composer', 'install', '--no-dev', '--no-interaction', '--no-progress', '--optimize-autoloader'], $app, $env, COMPOSER_BOUND);
     if (0 !== $status) {
         $install->fail('composer', 'composer install --no-dev', \sprintf('exited %d:%s', $status, "\n".tail($out."\n".$err, 15)));
 
@@ -475,7 +488,7 @@ function check(string $root, string $tmp): array
 
     $phases[] = $build = new Phase('build');
     foreach ([['tailwind:build', '--minify'], ['asset-map:compile']] as $command) {
-        [$status, $out, $err] = run([PHP_BINARY, 'bin/console', ...$command, '--no-interaction'], $app, $env, 600);
+        [$status, $out, $err] = run([PHP_BINARY, 'bin/console', ...$command, '--no-interaction'], $app, $env, BUILD_BOUNDS[$command[0]]);
         if (0 !== $status) {
             $build->fail('build', 'bin/console '.implode(' ', $command), \sprintf('exited %d:%s', $status, "\n".tail($out."\n".$err, 15)));
         }
@@ -485,7 +498,7 @@ function check(string $root, string $tmp): array
     }
 
     $phases[] = $dashboard = new Phase('routes');
-    [$status, $out, $err] = run([PHP_BINARY, 'bin/console', 'debug:router', '--format=json', '--no-interaction'], $app, $env, 120);
+    [$status, $out, $err] = run([PHP_BINARY, 'bin/console', 'debug:router', '--format=json', '--no-interaction'], $app, $env, ROUTER_BOUND);
     $listed = json_decode($out, true);
     if (0 !== $status || !is_array($listed)) {
         $dashboard->error(\sprintf('bin/console debug:router exited %d without a JSON list: %s', $status, tail($out."\n".$err, 5)));
@@ -588,7 +601,8 @@ function selfTest(): int
     file_put_contents($site.'/router.php', <<<'ROUTER'
         <?php
         $plan = json_decode((string) file_get_contents(__DIR__.'/plan.json'), true);
-        [$status, $type, $body] = $plan[(string) parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH)] ?? [404, 'text/html', 'not found'];
+        [$status, $type, $body, $delay] = ($plan[(string) parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH)] ?? [404, 'text/html', 'not found']) + [3 => 0];
+        sleep($delay);
         http_response_code($status);
         header('Content-Type: '.$type);
         echo $body;
@@ -627,6 +641,10 @@ function selfTest(): int
         $inline = '<link rel="stylesheet" href="/assets/styles/app-1.css"><script type="importmap">{"imports":{"app":"/assets/app-1.js","a.css":"data:application/javascript,","b.css":"data:application/javascript,document.head.appendChild(Object.assign(document.createElement(`link`),{rel:`stylesheet`,href:`/assets/vendor/b-1.css`}))"}}</script>';
         $expect('pages: an inline module is not requested, and the stylesheet it links answers', $pages(['/' => [200, 'text/html', $page($inline)], '/assets/vendor/b-1.css' => [200, 'text/css', 'b{}']]), []);
         $expect('pages: a stylesheet an inline module links that does not answer fails', $pages(['/' => [200, 'text/html', $page($inline)]]), ['stylesheet /assets/vendor/b-1.css']);
+        // last, since the fake app answers one request at a time: a page that answers after 7 s, past the bound of 5 s
+        file_put_contents($site.'/plan.json', json_encode(array_replace($good, ['/slow' => [200, 'text/html', $page($head), 7]])));
+        $late = pageProblems('http://127.0.0.1:'.$port, [['/slow', 200]]);
+        $expect('pages: a request past its bound fails, named, saying so', [array_map(static fn (array $p): string => $p['kind'].' '.$p['path'], $late), str_contains((string) ($late[0]['detail'] ?? ''), 'nothing answered within 5 s')], [['status /slow'], true]);
     } finally {
         proc_terminate($server);
         proc_close($server);
