@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 namespace App\Command;
 
 use Symfony\Component\AssetMapper\AssetMapper;
@@ -81,19 +83,55 @@ final class ExportStaticCommand
         }
 
         $filesystem = new Filesystem();
-        $dir = Path::makeAbsolute($dir, getcwd());
+        // Untested: no test can make getcwd() fail in the process that runs it.
+        $cwd = getcwd();
+        if (false === $cwd) {
+            $io->error(
+                'The current directory cannot be read, so the directory for the static tour cannot be resolved.',
+            );
+
+            return Command::FAILURE;
+        }
+        $dir = Path::makeAbsolute($dir, $cwd);
         if (Path::isBasePath($dir, $this->projectDir) || Path::isBasePath($this->projectDir, $dir)) {
             $io->error('Choose a directory outside the application for the static tour.');
 
             return Command::INVALID;
         }
-        if (is_link($dir) || file_exists($dir) && (!is_dir($dir) || [] !== array_diff(scandir($dir), ['.', '..']))) {
+        if (is_link($dir) || file_exists($dir) && !is_dir($dir)) {
             $io->error(\sprintf(
                 '%s is not an empty directory. Choose an empty or new one, so no earlier export is mixed in.',
                 $dir,
             ));
 
             return Command::INVALID;
+        }
+        if (file_exists($dir)) {
+            // scandir() reports why it failed as a warning: keep it for the message, so it does not escape the command.
+            $reason = 'no reason given';
+            set_error_handler(static function (int $_level, string $message) use (&$reason): bool {
+                $reason = $message;
+
+                return true;
+            });
+            try {
+                $entries = scandir($dir);
+            } finally {
+                restore_error_handler();
+            }
+            if (false === $entries) {
+                $io->error(\sprintf('%s cannot be listed, so it cannot be checked to be empty: %s', $dir, $reason));
+
+                return Command::INVALID;
+            }
+            if ([] !== array_diff($entries, ['.', '..'])) {
+                $io->error(\sprintf(
+                    '%s is not an empty directory. Choose an empty or new one, so no earlier export is mixed in.',
+                    $dir,
+                ));
+
+                return Command::INVALID;
+            }
         }
 
         // AssetMapper keeps old fingerprinted assets on a warm build. Publish only the files named by this compile, so
@@ -103,6 +141,23 @@ final class ExportStaticCommand
             true,
             flags: \JSON_THROW_ON_ERROR,
         );
+        if (!\is_array($manifest)) {
+            throw new \UnexpectedValueException(\sprintf(
+                'The compiled assets\' manifest is not a list of assets: %s.',
+                get_debug_type($manifest),
+            ));
+        }
+        // The entrypoints' names are checked before anything is copied, so a bad one leaves the directory empty.
+        $metadata = [AssetMapper::MANIFEST_FILE_NAME, ImportMapGenerator::IMPORT_MAP_CACHE_FILENAME];
+        foreach ($this->importMap->getEntrypointNames() as $entrypoint) {
+            if (!\is_string($entrypoint)) {
+                throw new \UnexpectedValueException(\sprintf(
+                    'An import map entrypoint is not named by a string: %s.',
+                    get_debug_type($entrypoint),
+                ));
+            }
+            $metadata[] = \sprintf(ImportMapGenerator::ENTRYPOINT_CACHE_FILENAME_PATTERN, $entrypoint);
+        }
         foreach ($manifest as $path) {
             if (!\is_string($path) || !str_starts_with($path, '/assets/') || !Path::isBasePath('/assets', $path)) {
                 throw new \UnexpectedValueException(\sprintf(
@@ -111,10 +166,6 @@ final class ExportStaticCommand
                 ));
             }
             $filesystem->copy($this->projectDir . '/public' . $path, $dir . $path);
-        }
-        $metadata = [AssetMapper::MANIFEST_FILE_NAME, ImportMapGenerator::IMPORT_MAP_CACHE_FILENAME];
-        foreach ($this->importMap->getEntrypointNames() as $entrypoint) {
-            $metadata[] = \sprintf(ImportMapGenerator::ENTRYPOINT_CACHE_FILENAME_PATTERN, $entrypoint);
         }
         foreach ($metadata as $file) {
             $filesystem->copy($assets . '/' . $file, $dir . '/assets/' . $file);
