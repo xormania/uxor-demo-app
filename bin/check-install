@@ -17,8 +17,9 @@ declare(strict_types=1);
  *   can leave a component on a later line, with no message.
  * - The committed recipe files equal a fresh `ux:install` of the recorded recipes at the recorded revision, into a
  *   temporary directory.
- * - The package's own tools (`uxor setup`, a preview; `uxor environment`; native Mago) run, and write nothing that is
- *   not ignored.
+ * - The package's own tools run and write nothing that is not ignored: `uxor setup` (a preview), `uxor environment`, and
+ *   Mago, natively, through the steps of CI's Mago check: each scope selects files, then the formatter's check, the
+ *   lint and the analysis pass.
  *
  * It runs in the app's runtime, where every file an install generates is generated:
  *
@@ -714,6 +715,95 @@ final class Phase
     }
 }
 
+/**
+ * CI's Mago check, run natively in the installed app. CI runs it through the package's launcher (`uxor-mago check`),
+ * which needs a Docker host that the runtime is not given; here it runs without Docker and without the launcher's
+ * trust flag, through the same steps, over the same scopes, with the same Mago release (the launcher's image and the
+ * app's lock both hold 1.60.2): each scope (formatter, linter, analyzer) selects at least one file, then the formatter's
+ * check, the lint and the analysis run, stopping at the first that fails. Each is bounded and judged by its exit status;
+ * a failure names its step and the files it reports. The formatter's check reports only how many files it would
+ * change, so its preview (`format --dry-run`, which writes nothing) names them, in its "diff of '<file>':" lines.
+ *
+ * @param list<string> $mago the command that runs Mago: the app's vendor/bin/mago, or a stand-in in the self-test
+ * @param string $home Mago's home and cache, outside the app
+ * @param int $bound seconds for each step; the analysis has three times as long
+ */
+function magoPhase(string $app, array $mago, string $home, int $bound = 300): Phase
+{
+    $phase = new Phase('mago');
+    if (!is_dir($home)) {
+        mkdir($home, 0700, true);
+    }
+    $env = ['HOME' => $home, 'XDG_CACHE_HOME' => $home.'/cache', 'NO_COLOR' => '1'];
+    [$status, $out, $err] = run([...$mago, '--version'], $app, $env, $bound);
+    $phase->output['mago --version'] = trim($out."\n".$err);
+    if (0 !== $status) {
+        return $phase->error('mago --version exited '.$status.': '.tail($err, 3));
+    }
+    foreach (['formatter', 'linter', 'analyzer'] as $scope) {
+        [$status, $out, $err] = run([...$mago, 'list-files', '--command', $scope], $app, $env, $bound);
+        $files = array_values(array_filter(explode("\n", trim($out))));
+        $phase->output['mago list-files --command '.$scope] = 0 === $status ? count($files).' files' : tail($out."\n".$err, 5);
+        if (0 !== $status || [] === $files) {
+            return $phase->add([problem('mago-scope', $scope, 0 !== $status
+                ? \sprintf('mago list-files --command %s exited %d: %s', $scope, $status, tail($out."\n".$err, 3))
+                : 'Mago selected no files for '.$scope.': check the paths and excludes in mago.toml')]);
+        }
+    }
+    foreach ([['format', '--check'], ['lint'], ['analyze']] as $step) {
+        $name = 'mago '.implode(' ', $step);
+        [$status, $out, $err] = run([...$mago, ...$step], $app, $env, 'analyze' === $step[0] ? 3 * $bound : $bound);
+        $phase->output[$name] = ['exit' => $status, 'output' => tail($out."\n".$err, 40)];
+        if (124 === $status && str_contains($err, '[stopped after')) {
+            return $phase->error($name.' did not end within its bound: '.trim(tail($err, 1)));
+        }
+        if (0 !== $status) {
+            $kind = 'mago-'.$step[0];
+            $files = reportedFiles($app, $out."\n".$err);
+            $detail = \sprintf('%s exited %d', $name, $status);
+            if ([] === $files && 'format' === $step[0]) {
+                // the formatter's check gives only a count: its preview, which writes nothing, names the files
+                [, $preview, $previewErr] = run([...$mago, 'format', '--dry-run'], $app, $env, $bound);
+                $phase->output['mago format --dry-run'] = tail($preview."\n".$previewErr, 80);
+                preg_match_all("/^diff of '(.+)':\\s*$/m", (string) preg_replace('/\\e\\[[0-9;]*[A-Za-z]/', '', $preview), $headers);
+                $files = reportedFiles($app, implode("\n", $headers[1]));
+                $detail .= '; mago format --dry-run shows the change';
+            }
+
+            return $phase->add([] === $files
+                ? [problem($kind, $name, $detail.': '.tail($out."\n".$err, 5))]
+                : array_map(static fn (string $file): array => problem($kind, $file, $detail), $files));
+        }
+    }
+
+    return $phase;
+}
+
+/** @return list<string> the files of the app that a tool's output names, in order, once each */
+function reportedFiles(string $app, string $output): array
+{
+    $output = (string) preg_replace('/\e\[[0-9;]*[A-Za-z]/', '', $output);
+    preg_match_all('#(?<![\w./-])/?(?:[\w.-]+/)*[\w.-]+\.(?:php|twig)(?![\w/])#', $output, $matches);
+    $files = [];
+    foreach ($matches[0] as $path) {
+        if (str_starts_with($path, $app.'/')) {
+            $path = substr($path, strlen($app) + 1);
+        }
+        if (str_starts_with($path, '/')) {
+            continue; // a file outside the app
+        }
+        // a diff header may prefix the path (a/src/X.php): the longest tail of it that is a file of the app
+        for ($segments = explode('/', $path); [] !== $segments; array_shift($segments)) {
+            if (is_file($app.'/'.implode('/', $segments))) {
+                $files[implode('/', $segments)] = true;
+                break;
+            }
+        }
+    }
+
+    return array_keys($files);
+}
+
 function check(string $root, string $tmp): array
 {
     $phases = [];
@@ -893,12 +983,8 @@ function check(string $root, string $tmp): array
     }
     $environment->add(statusProblems(git($app, 'status', '--porcelain=v1', '-z', '--untracked-files=all')[1], 'uxor environment'));
 
-    $phases[] = $mago = new Phase('mago');
-    [$status, $out, $err] = run(['vendor/bin/mago', '--version'], $app);
-    $mago->output['mago --version'] = trim($out."\n".$err);
-    if (0 !== $status) {
-        $mago->error('vendor/bin/mago --version exited '.$status.': '.tail($err, 3));
-    } else {
+    $phases[] = $mago = magoPhase($app, ['vendor/bin/mago'], $tmp.'/mago-home');
+    if ('ERROR' !== $mago->status) {
         $mago->add(statusProblems(git($app, 'status', '--porcelain=v1', '-z', '--untracked-files=all')[1], 'mago'));
     }
 
@@ -1039,6 +1125,54 @@ function selfTest(): int
         ] as $case => [$arguments, $reason]) {
             $same($case, runSelf($arguments, 60), [2, 'check-install: '.$reason]);
         }
+    }
+
+    // the mago phase, over a stand-in for Mago that answers each command as the case says
+    $magoDir = sys_get_temp_dir().'/install-check-mago-'.bin2hex(random_bytes(6));
+    try {
+        mkdir($magoDir.'/app/src/Controller', 0777, true);
+        file_put_contents($magoDir.'/app/src/Kernel.php', "<?php\n");
+        file_put_contents($magoDir.'/app/src/Controller/RevenueAssistantController.php', "<?php\n");
+        file_put_contents($magoDir.'/mago', <<<'STUB'
+            <?php
+            $plan = json_decode((string) file_get_contents(__DIR__.'/plan.json'), true);
+            $command = implode(' ', array_slice($argv, 1));
+            file_put_contents(__DIR__.'/calls', $command."\n", FILE_APPEND);
+            [$status, $output, $sleep] = ($plan[$command] ?? [0, '']) + [2 => 0];
+            sleep($sleep);
+            echo $output;
+            exit($status);
+            STUB);
+        $mago = static function (array $answers, int $bound = 30) use ($magoDir): array {
+            file_put_contents($magoDir.'/plan.json', json_encode($answers + [
+                '--version' => [0, 'mago 1.60.2'],
+                'list-files --command formatter' => [0, "src/Kernel.php\n"],
+                'list-files --command linter' => [0, "src/Kernel.php\n"],
+                'list-files --command analyzer' => [0, "src/Kernel.php\n"],
+            ]));
+            if (is_file($magoDir.'/calls')) {
+                unlink($magoDir.'/calls');
+            }
+            $phase = magoPhase($magoDir.'/app', [PHP_BINARY, $magoDir.'/mago'], $magoDir.'/home', $bound);
+            $calls = is_file($magoDir.'/calls') ? explode("\n", trim((string) file_get_contents($magoDir.'/calls'))) : [];
+
+            return [$phase->status, array_map(static fn (array $p): string => $p['kind'].' '.$p['path'], $phase->problems), $calls];
+        };
+        $guard = ['--version', 'list-files --command formatter', 'list-files --command linter', 'list-files --command analyzer'];
+        $same('mago: a clean tree passes, after every step of CI\'s check', $mago([]), ['PASS', [], [...$guard, 'format --check', 'lint', 'analyze']]);
+        $same('mago: a file the formatter would change fails the phase, named by its preview', $mago([
+            'format --check' => [1, "\n INFO Found 1 file(s) need formatting. Run the command without '--check' to format them.\n"],
+            'format --dry-run' => [0, "diff of 'src/Controller/RevenueAssistantController.php':\n--- original\n+++ modified\n@@ -1 +1 @@\n-require 'src/Kernel.php';\n+require 'src/Kernel.php' ;\n"],
+        ]), ['FAIL', ['mago-format src/Controller/RevenueAssistantController.php'], [...$guard, 'format --check', 'format --dry-run']]);
+        $same('mago: a lint error fails the phase, named', $mago(['lint' => [1, "error[no-empty]: empty block\n  --> src/Kernel.php:3:1\n"]]), ['FAIL', ['mago-lint src/Kernel.php'], [...$guard, 'format --check', 'lint']]);
+        $same('mago: an analysis error fails the phase, named', $mago(['analyze' => [1, "error[undefined-function]: x\n  --> ".$magoDir."/app/src/Kernel.php:2:5\n"]]), ['FAIL', ['mago-analyze src/Kernel.php'], [...$guard, 'format --check', 'lint', 'analyze']]);
+        $same('mago: a failure that names no file of the app fails the phase', $mago(['lint' => [2, "error: the configuration is not valid\n"]]), ['FAIL', ['mago-lint mago lint'], [...$guard, 'format --check', 'lint']]);
+        $same('mago: a scope with no files fails the phase', $mago(['list-files --command linter' => [0, '']]), ['FAIL', ['mago-scope linter'], ['--version', 'list-files --command formatter', 'list-files --command linter']]);
+        $same('mago: a scope Mago cannot list fails the phase', $mago(['list-files --command formatter' => [2, "error: no such scope\n"]]), ['FAIL', ['mago-scope formatter'], ['--version', 'list-files --command formatter']]);
+        $same('mago: a step past its bound is an error, not a pass', $mago(['lint' => [0, '', 4]], 1), ['ERROR', [], [...$guard, 'format --check', 'lint']]);
+        $same('mago: a Mago that does not run is an error', $mago(['--version' => [127, '']]), ['ERROR', [], ['--version']]);
+    } finally {
+        removeTree($magoDir);
     }
 
     // run() on children that test its two failure modes, each in a bounded probe: an end, never a hang
