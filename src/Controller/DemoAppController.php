@@ -6,6 +6,8 @@ namespace App\Controller;
 
 use App\Form\ForgotPasswordType;
 use App\Form\LoginType;
+use App\Form\NotificationsType;
+use App\Form\ProfileType;
 use App\Form\RegistrationType;
 use Symfony\Bundle\FrameworkBundle\Controller\AbstractController;
 use Symfony\Component\EventDispatcher\Attribute\AsEventListener;
@@ -90,6 +92,62 @@ final class DemoAppController extends AbstractController
             ['form' => $form, 'sent' => $request->query->getBoolean('sent')],
             new Response(null, $form->isSubmitted() ? 422 : 200),
         );
+    }
+
+    #[Route(
+        '/settings/profile',
+        name: 'app_demo_settings_profile',
+        methods: ['GET', 'POST'],
+        options: ['uxor_csrf' => 'symfony-form'],
+    )]
+    public function settingsProfile(Request $request): Response
+    {
+        $form = $this->createForm(ProfileType::class, ['name' => 'Bonnie Green', 'email' => 'bonnie@example.com']);
+        $form->handleRequest($request);
+        if ($form->isSubmitted() && $form->isValid()) {
+            $this->addFlash('success', 'Profile saved.');
+
+            return $this->redirectToRoute('app_demo_settings_profile', [], Response::HTTP_SEE_OTHER);
+        }
+
+        return $this->render(
+            'demo_app/settings_profile.html.twig',
+            ['form' => $form],
+            new Response(null, $form->isSubmitted() ? 422 : 200),
+        );
+    }
+
+    #[Route(
+        '/settings/notifications',
+        name: 'app_demo_settings_notifications',
+        methods: ['GET', 'POST'],
+        options: ['uxor_csrf' => 'symfony-form'],
+    )]
+    public function settingsNotifications(Request $request): Response
+    {
+        $form = $this->createForm(NotificationsType::class, [
+            'orders' => true,
+            'mentions' => true,
+            'newsletter' => false,
+        ]);
+        $form->handleRequest($request);
+        if ($form->isSubmitted() && $form->isValid()) {
+            $this->addFlash('success', 'Preferences saved.');
+
+            return $this->redirectToRoute('app_demo_settings_notifications', [], Response::HTTP_SEE_OTHER);
+        }
+
+        return $this->render(
+            'demo_app/settings_notifications.html.twig',
+            ['form' => $form],
+            new Response(null, $form->isSubmitted() ? 422 : 200),
+        );
+    }
+
+    #[Route('/settings/billing', name: 'app_demo_settings_billing', methods: ['GET'])]
+    public function settingsBilling(): Response
+    {
+        return $this->render('demo_app/settings_billing.html.twig');
     }
 
     #[Route('/not-found', name: 'app_demo_not_found', methods: ['GET'])]
