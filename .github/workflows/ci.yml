@@ -38,8 +38,8 @@ jobs:
               run: docker compose run --rm --no-deps --entrypoint php -v "$RUNNER_TEMP:/report" php bin/check-install --report=/report/install-check.json
 
             # The package's Docker-backed Mago launcher needs a Docker host, which the runtime container is not given.
-            # It runs here on the ordinary development install. Its findings are recorded, not judged: the recipe
-            # files stay as installed. It must write nothing that is not ignored.
+            # It runs here on the ordinary development install. The step ends with the check's exit status, so a
+            # failing check fails CI, and it fails too when the check leaves files that are not ignored.
             - name: Run the package's Mago checks
               if: ${{ steps.install-check.outcome == 'success' }}
               run: |
@@ -47,6 +47,7 @@ jobs:
                   vendor/bin/uxor-mago version
                   status=0
                   vendor/bin/uxor-mago --trust-project-code check || status=$?
+                  echo "uxor-mago --trust-project-code check exited $status"
                   echo "uxor-mago --trust-project-code check exited $status" >> "$GITHUB_STEP_SUMMARY"
                   changes=$(git status --porcelain)
                   if [ -n "$changes" ]; then
@@ -54,6 +55,7 @@ jobs:
                       echo "$changes"
                       exit 1
                   fi
+                  exit "$status"
 
             - name: Keep the install check's report
               if: ${{ always() }}
