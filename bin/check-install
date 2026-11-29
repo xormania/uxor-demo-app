@@ -119,6 +119,72 @@ function probe(string $mode, int $limit): array
     return [$ended, $printed];
 }
 
+/**
+ * The arguments, read by hand: getopt() skips an option it does not know, an option without its value and everything
+ * after the first plain argument, without a word, and takes the last of an option given twice. Every argument must be
+ * one of these options, given once, and nothing else.
+ *
+ * @param list<string> $valued options that take a value
+ * @param list<string> $flags options that take none
+ * @return array{array<string, string|true>, ?string} [the options, what is wrong]
+ */
+function arguments(array $given, array $valued, array $flags): array
+{
+    $options = [];
+    for ($i = 0; $i < count($given); ++$i) {
+        $argument = $given[$i];
+        [$name, $value] = str_contains($argument, '=') ? explode('=', $argument, 2) : [$argument, null];
+        $key = substr($name, 2);
+        if (!str_starts_with($name, '--') || (!in_array($key, $valued, true) && !in_array($key, $flags, true))) {
+            return [[], (str_starts_with($argument, '-') ? 'unknown argument ' : 'unexpected argument ').$argument];
+        }
+        if (array_key_exists($key, $options)) {
+            return [[], '--'.$key.' is given twice'];
+        }
+        if (in_array($key, $flags, true)) {
+            if (null !== $value) {
+                return [[], '--'.$key.' takes no value'];
+            }
+            $options[$key] = true;
+            continue;
+        }
+        if (null === $value) {
+            $value = $given[$i + 1] ?? null;
+            if (null === $value || str_starts_with($value, '-')) {
+                return [[], '--'.$key.' needs a value'];
+            }
+            ++$i;
+        }
+        if ('' === $value) {
+            return [[], '--'.$key.' needs a value'];
+        }
+        $options[$key] = $value;
+    }
+
+    return [$options, null];
+}
+
+/**
+ * This script again with $arguments, under a bound and with CHECK_SELF_TEST_NESTED set, so that a self-test it starts
+ * skips the cases that start it again: its exit status, or -1 when it did not end within $limit seconds.
+ */
+function runSelf(array $arguments, int $limit): int
+{
+    $process = proc_open([PHP_BINARY, __FILE__, ...$arguments], [0 => ['file', '/dev/null', 'r'], 1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']], $pipes, null, ['CHECK_SELF_TEST_NESTED' => '1'] + getenv());
+    for ($deadline = microtime(true) + $limit; microtime(true) < $deadline; usleep(20_000)) {
+        $state = proc_get_status($process);
+        if (!$state['running']) {
+            proc_close($process);
+
+            return (int) $state['exitcode'];
+        }
+    }
+    proc_terminate($process, 9);
+    proc_close($process);
+
+    return -1;
+}
+
 /** The probe modes: run() on a child that floods its standard error, and on one that does not end by itself. */
 function probeMode(string $mode): int
 {
@@ -945,6 +1011,18 @@ function selfTest(): int
     $expect('components off the line, and one not covered', lineProblems($locked, ['symfony/mime', 'symfony/console', 'symfony/stopwatch'], '8.1.*', '8.1.'), ['off-line symfony/mime', 'off-line symfony/stopwatch']);
     $expect('every component on the line', lineProblems([['name' => 'symfony/mime', 'version' => 'v8.1.12']], ['symfony/mime'], '8.1.*', '8.1.'), []);
 
+    // the script as it is called: every argument one that the mode understands, and nothing else
+    if (false === getenv('CHECK_SELF_TEST_NESTED')) {
+        $same('a misspelt --self-test, refused', runSelf(['--self-test', '--self_test'], 60), 2);
+        $same('a misspelt --report, refused', runSelf(['--self-test', '--reprot=/x'], 60), 2);
+        $same('--report without its value, refused', runSelf(['--self-test', '--report'], 60), 2);
+        $same('--report given twice, refused', runSelf(['--self-test', '--report=/a', '--report=/b'], 60), 2);
+        $same('a misspelt --keep, refused', runSelf(['--self-test', '--kep'], 60), 2);
+        $same('a plain argument, refused', runSelf(['--self-test', 'stray'], 60), 2);
+        $same('--keep with --self-test, refused', runSelf(['--self-test', '--keep'], 60), 2);
+        $same('--self-test given twice, refused', runSelf(['--self-test', '--self-test'], 60), 2);
+    }
+
     // run() on children that test its two failure modes, each in a bounded probe: an end, never a hang
     [$ended, $printed] = probe('flood', 15);
     $same('a child writing 300 KB to standard error ends with its result', [$ended, json_decode($printed, true)], [true, [0, 'done', 300000]]);
@@ -991,7 +1069,19 @@ function selfTest(): int
     return [] === $failures ? 0 : 1;
 }
 
-$options = getopt('', ['report:', 'keep', 'self-test', 'probe:']);
+[$options, $wrong] = arguments(array_slice($argv, 1), ['report', 'probe'], ['keep', 'self-test']);
+foreach (['self-test', 'probe'] as $mode) {
+    if (null === $wrong && isset($options[$mode]) && 1 !== count($options)) {
+        $wrong = '--'.$mode.' takes no other argument';
+    }
+}
+if (null === $wrong && isset($options['probe']) && !in_array($options['probe'], ['flood', 'stall'], true)) {
+    $wrong = 'unknown probe '.$options['probe'];
+}
+if (null !== $wrong) {
+    fwrite(STDERR, 'check-install: '.$wrong."\nUsage: php bin/check-install [--report=<file>] [--keep]\n       php bin/check-install --self-test\n");
+    exit(2);
+}
 if (isset($options['probe'])) {
     exit(probeMode((string) $options['probe']));
 }

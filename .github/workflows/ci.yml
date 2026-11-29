@@ -64,7 +64,8 @@ jobs:
               with:
                   name: install-check
                   path: ${{ runner.temp }}/install-check.json
-                  if-no-files-found: ignore
+                  # The check is told to write it: a missing report means the check did not finish
+                  if-no-files-found: error
 
     phpunit:
         name: PHPUnit
