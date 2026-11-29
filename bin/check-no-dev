@@ -148,23 +148,32 @@ function arguments(array $given, array $valued, array $flags): array
 
 /**
  * This script again with $arguments, under a bound and with CHECK_SELF_TEST_NESTED set, so that a self-test it starts
- * skips the cases that start it again: its exit status, or -1 when it did not end within $limit seconds.
+ * skips the cases that start it again: its exit status (-1 when it did not end within $limit seconds) and the first
+ * line of its standard error, which gives the reason for a refusal.
+ *
+ * @return array{int, string}
  */
-function runSelf(array $arguments, int $limit): int
+function runSelf(array $arguments, int $limit): array
 {
-    $process = proc_open([PHP_BINARY, __FILE__, ...$arguments], [0 => ['file', '/dev/null', 'r'], 1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']], $pipes, null, ['CHECK_SELF_TEST_NESTED' => '1'] + getenv());
+    $errors = tmpfile();
+    $process = proc_open([PHP_BINARY, __FILE__, ...$arguments], [0 => ['file', '/dev/null', 'r'], 1 => ['file', '/dev/null', 'w'], 2 => $errors], $pipes, null, ['CHECK_SELF_TEST_NESTED' => '1'] + getenv());
+    $status = -1;
     for ($deadline = microtime(true) + $limit; microtime(true) < $deadline; usleep(20_000)) {
         $state = proc_get_status($process);
         if (!$state['running']) {
-            proc_close($process);
-
-            return (int) $state['exitcode'];
+            $status = (int) $state['exitcode'];
+            break;
         }
     }
-    proc_terminate($process, 9);
+    if (-1 === $status) {
+        proc_terminate($process, 9);
+    }
     proc_close($process);
+    rewind($errors);
+    $first = strtok((string) stream_get_contents($errors), "\n");
+    fclose($errors);
 
-    return -1;
+    return [$status, false === $first ? '' : $first];
 }
 
 /** The probe modes: run() on a child that floods its standard error, and on one that does not end by itself. */
@@ -420,13 +429,24 @@ function selfTest(): int
             $failures[] = \sprintf("%s\n    expected %s\n    actual   %s", $case, json_encode($expected), json_encode($actual));
         }
     };
-    // the script as it is called: every argument one that the mode understands, and nothing else
+    // the script as it is called: every argument one that the mode understands, given once, and nothing else. Each case
+    // names the reason it expects, so that one refusal cannot stand in for another: every refusal exits 2.
     if (false === getenv('CHECK_SELF_TEST_NESTED')) {
-        $expect('a misspelt --self-test, refused', runSelf(['--self-test', '--self_test'], 60), 2);
-        $expect('a misspelt --keep, refused', runSelf(['--self-test', '--kep'], 60), 2);
-        $expect('a plain argument, refused', runSelf(['--self-test', 'stray'], 60), 2);
-        $expect('--keep with --self-test, refused', runSelf(['--self-test', '--keep'], 60), 2);
-        $expect('--self-test given twice, refused', runSelf(['--self-test', '--self-test'], 60), 2);
+        foreach ([
+            'a misspelt --self-test, refused' => [['--self-test', '--self_test'], 'unknown argument --self_test'],
+            'a misspelt --keep, refused' => [['--self-test', '--kep'], 'unknown argument --kep'],
+            'a plain argument, refused' => [['--self-test', 'stray'], 'unexpected argument stray'],
+            '--probe without its value, refused' => [['--self-test', '--probe'], '--probe needs a value'],
+            '--probe with an empty value, refused' => [['--self-test', '--probe='], '--probe needs a value'],
+            '--keep with a value, refused' => [['--self-test', '--keep=yes'], '--keep takes no value'],
+            '--probe given twice, refused' => [['--probe=flood', '--probe=flood'], '--probe is given twice'],
+            '--self-test given twice, refused' => [['--self-test', '--self-test'], '--self-test is given twice'],
+            '--keep with --self-test, refused' => [['--self-test', '--keep'], '--self-test takes no other argument'],
+            '--probe with another argument, refused' => [['--probe=flood', '--keep'], '--probe takes no other argument'],
+            'an unknown probe, refused' => [['--probe=other'], 'unknown probe other'],
+        ] as $case => [$arguments, $reason]) {
+            $expect($case, runSelf($arguments, 60), [2, 'check-no-dev: '.$reason]);
+        }
     }
 
     // run() on children that test its two failure modes, each in a bounded probe: an end, never a hang
