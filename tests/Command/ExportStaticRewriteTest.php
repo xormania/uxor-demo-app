@@ -26,9 +26,61 @@ use PHPUnit\Framework\TestCase;
  * pattern cache when pcre.jit is turned off later: a case run after any test that rewrote a page (this class's healthy
  * case, DemoExportTest) would match and pass no error. So each case runs in its own PHP process, where JIT is
  * off before any of the export's patterns is compiled.
+ *
+ * Within the limit, a page is rewritten with every asset URL under the base path, the stylesheet an inline module of
+ * its import map links among them.
  */
 final class ExportStaticRewriteTest extends TestCase
 {
+    /**
+     * The import map as the app's production dashboard writes it (7eb83e5, saved from a run of bin/check-no-dev). For
+     * the CSS file a script imports (flowbite/dist/flowbite.min.css), AssetMapper writes an inline module that links
+     * that file at run time; its address is in backticks.
+     */
+    private const IMPORT_MAP = <<<'HTML'
+        <script type="importmap" data-turbo-track="reload" nonce="ET3eQNscnh3hYub4pG2uXo97">
+        {
+            "imports": {
+                "app": "/assets/app-Yt6aQ3r.js",
+                "/assets/stimulus_bootstrap.js": "/assets/stimulus_bootstrap-XNKv09L.js",
+                "/assets/styles/app.css": "data:application/javascript,",
+                "@symfony/stimulus-bundle": "/assets/@symfony/stimulus-bundle/loader-OHfh7x6.js",
+                "@hotwired/stimulus": "/assets/vendor/@hotwired/stimulus/stimulus.index-ryewcoo.js",
+                "/assets/@symfony/stimulus-bundle/controllers.js": "/assets/@symfony/stimulus-bundle/controllers-b2RsNMl.js",
+                "/assets/@symfony/ux-chartjs/controller.js": "/assets/@symfony/ux-chartjs/controller-2UQRCR0.js",
+                "/assets/@symfony/ux-turbo/turbo_controller.js": "/assets/@symfony/ux-turbo/turbo_controller-bFCo5ub.js",
+                "/assets/@symfony/ux-turbo/mercure_stream_source_element.js": "/assets/@symfony/ux-turbo/mercure_stream_source_element-FNqOdqt.js",
+                "/assets/controllers/alert_controller.js": "/assets/controllers/alert_controller-YR8R2Bx.js",
+                "/assets/controllers/avatar_controller.js": "/assets/controllers/avatar_controller-KbhZHNx.js",
+                "/assets/controllers/calendar_controller.js": "/assets/controllers/calendar_controller-GI6BWkH.js",
+                "/assets/controllers/calendar_display_controller.js": "/assets/controllers/calendar_display_controller-BLl9mYv.js",
+                "/assets/controllers/chart_controller.js": "/assets/controllers/chart_controller-1h9MDl2.js",
+                "/assets/controllers/drawer_controller.js": "/assets/controllers/drawer_controller-IwNcUth.js",
+                "/assets/controllers/form_reset_controller.js": "/assets/controllers/form_reset_controller-yyrjiZN.js",
+                "/assets/controllers/mobile_nav_controller.js": "/assets/controllers/mobile_nav_controller-gxDPi7n.js",
+                "/assets/controllers/nav_menu_controller.js": "/assets/controllers/nav_menu_controller-LoULuNx.js",
+                "/assets/controllers/navbar_controller.js": "/assets/controllers/navbar_controller-Ap7szXZ.js",
+                "/assets/controllers/section_nav_controller.js": "/assets/controllers/section_nav_controller-zm7OjQ-.js",
+                "/assets/controllers/side_nav_controller.js": "/assets/controllers/side_nav_controller-wAKPLUV.js",
+                "/assets/controllers/sidebar_controller.js": "/assets/controllers/sidebar_controller-pGhy6U6.js",
+                "/assets/controllers/tabs_controller.js": "/assets/controllers/tabs_controller-brDu8TQ.js",
+                "/assets/controllers/theme_toggle_controller.js": "/assets/controllers/theme_toggle_controller-XCXABP5.js",
+                "/assets/controllers/toast_controller.js": "/assets/controllers/toast_controller-dbThT6k.js",
+                "/assets/controllers/tooltip_controller.js": "/assets/controllers/tooltip_controller-FYxn3hH.js",
+                "chart.js": "/assets/vendor/chart.js/chart.js.index-XJ2ZKmA.js",
+                "@hotwired/turbo": "/assets/vendor/@hotwired/turbo/turbo.index-J4AkTcK.js",
+                "/assets/lib/uxor-turbo.js": "/assets/lib/uxor-turbo-0ve5x_5.js",
+                "/assets/lib/uxor-navigation.js": "/assets/lib/uxor-navigation-XVFtSEJ.js",
+                "/assets/lib/uxor-floating.js": "/assets/lib/uxor-floating-z1VqaIi.js",
+                "@kurkle/color": "/assets/vendor/@kurkle/color/color.index-8p4uYqP.js",
+                "/assets/controllers/csrf_protection_controller.js": "/assets/controllers/csrf_protection_controller-xqKUo0u.js",
+                "/assets/controllers/revenue_assistant_controller.js": "/assets/controllers/revenue_assistant_controller-Rgac6U_.js",
+                "flowbite/dist/flowbite.min.css": "data:application/javascript,document.head.appendChild(Object.assign(document.createElement(`link`),{rel:`stylesheet`,href:`/assets/vendor/flowbite/dist/flowbite.min-iwOjxH8.css`}))"
+            }
+        }
+        </script>
+        HTML;
+
     /**
      * @return iterable<string, array{'rewrite'|'addDemoNotice', string, string, string}>
      */
@@ -81,5 +133,27 @@ final class ExportStaticRewriteTest extends TestCase
             .'<div data-controller="other"></div><script src="/uxor-demo-app/assets/app.js"></script></main></body></html>',
             ExportStaticCommand::rewrite($html, '/uxor-demo-app', '/'),
         );
+    }
+
+    public function testTheStylesheetAnInlineModuleLinksIsPutUnderTheBasePath(): void
+    {
+        self::assertTrue(class_exists(ExportStaticCommand::class), 'the static export command exists');
+        $rewritten = ExportStaticCommand::rewrite('<html><head>'.self::IMPORT_MAP.'</head><body><main id="main"></main></body></html>', '/uxor-demo-app', '/');
+
+        self::assertSame(['/uxor-demo-app/assets/vendor/flowbite/dist/flowbite.min-iwOjxH8.css'], self::inlineStylesheets($rewritten));
+    }
+
+    /** @return list<string> the stylesheets the inline (data:) modules of a page's import map link */
+    private static function inlineStylesheets(string $html): array
+    {
+        self::assertSame(1, preg_match('#<script type="importmap"[^>]*>(.*?)</script>#s', $html, $match), 'the page keeps its import map');
+        $linked = [];
+        foreach (json_decode($match[1], true, flags: \JSON_THROW_ON_ERROR)['imports'] as $address) {
+            if (str_starts_with($address, 'data:') && preg_match_all('/\bhref\s*:\s*(["\'`])(.*?)\1/s', rawurldecode(substr($address, strpos($address, ',') + 1)), $hrefs)) {
+                array_push($linked, ...$hrefs[2]);
+            }
+        }
+
+        return $linked;
     }
 }
