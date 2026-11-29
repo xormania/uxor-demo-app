@@ -1,0 +1,19 @@
+<twig:NavMenu:Submenu label="Account">
+    <twig:NavMenu:Link href="{{ path('app_demo_settings_profile') }}" route="app_demo_settings_profile">Profile</twig:NavMenu:Link>
+    <twig:NavMenu:Submenu label="Sign-in pages">
+        <twig:NavMenu:Link href="{{ path('app_demo_login') }}">Sign in</twig:NavMenu:Link>
+        <twig:NavMenu:Link href="{{ path('app_demo_signup') }}">Sign up</twig:NavMenu:Link>
+        <twig:NavMenu:Link href="{{ path('app_demo_forgot_password') }}">Forgot password</twig:NavMenu:Link>
+    </twig:NavMenu:Submenu>
+</twig:NavMenu:Submenu>
+{% if not app.request.attributes.get('_static_export') %}
+    <twig:NavMenu:Submenu label="Showcase">
+        <twig:NavMenu:Link href="https://xormania.github.io/uxor/r/form-theme/">Forms</twig:NavMenu:Link>
+        <twig:NavMenu:Submenu label="Lab">
+            <twig:NavMenu:Link href="https://xormania.github.io/uxor/#recipes">All scenarios</twig:NavMenu:Link>
+            <twig:NavMenu:Link href="https://xormania.github.io/uxor/r/side-nav/">Side nav</twig:NavMenu:Link>
+            <twig:NavMenu:Link href="https://xormania.github.io/uxor/r/mobile-nav/">Mobile nav</twig:NavMenu:Link>
+            <twig:NavMenu:Link href="https://xormania.github.io/uxor/r/nav-menu/">Navbar menus</twig:NavMenu:Link>
+        </twig:NavMenu:Submenu>
+    </twig:NavMenu:Submenu>
+{% endif %}

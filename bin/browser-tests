@@ -1,0 +1,251 @@
+#!/usr/bin/env bash
+# The app's browser tests, in the pinned browser. It starts that image's Playwright server on this machine's loopback,
+# runs `npx playwright test` with the arguments given against the running app, and stops the server afterwards, pass
+# or fail.
+#
+#   SERVER_NAME=:80 HTTP_PORT=8080 HTTPS_PORT=8443 HTTP3_PORT=8443 DEFAULT_URI=http://localhost:8080 \
+#       docker compose up --wait                                   # the app first, on ports of your choosing
+#   APP_URL=http://localhost:8080 bin/browser-tests                # every browser test, against the app at APP_URL
+#   APP_URL=http://localhost:8080 bin/browser-tests --grep blank   # one page's tests
+#   bin/browser-tests --self-test                                  # this script's own logic, without Docker
+#
+# APP_URL is required, and it must name its port (http://localhost:8080, not http://localhost): an address without
+# one, or a redirect from it, can reach another server of this machine on 80 or 443. The check reads the string as
+# written, since a URL parser drops a default port. The port must also be one that this checkout's own Compose project
+# publishes for its running app (`docker compose port php 80` or `443`), since another server could answer on any
+# other. For an app run without Compose, APP_OUTSIDE_COMPOSE=1 switches that second check off.
+#
+# The server's command line is the suite's own (node_modules/playwright, installed by `npm ci` from package-lock.json),
+# mounted read-only, so the container fetches nothing. The suite's @playwright/test must be the image's version. Docker
+# picks the server's port on 127.0.0.1. The suite's playwright.config.ts reaches the server at PW_BROWSER_WS_ENDPOINT
+# and routes the app's loopback address through this process (exposeNetwork).
+#
+# Every wait has a bound, in seconds, which the environment can change: BROWSER_PULL_TIMEOUT (600) for a first pull of
+# the image, BROWSER_READY_TIMEOUT (60) for the server, APP_READY_TIMEOUT (60) for the app, and BROWSER_TESTS_TIMEOUT
+# (3600) for the test run.
+#
+# Exit: the test run's own status; 2 when the tests could not be started; 124 when a bound was spent.
+set -euo pipefail
+
+IMAGE='mcr.microsoft.com/playwright:v1.58.2-noble@sha256:6446946a1d9fd62d9ae501312a2d76a43ee688542b21622056a372959b65d63d'
+VERSION=1.58.2
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
+
+say() { printf 'browser-tests: %s\n' "$*" >&2; }
+
+# bounded <seconds> <command> [arguments...]: run the command, and stop it once the bound is spent (status 124)
+bounded() {
+    local limit=$1 ticks=0 status=0
+    shift
+    "$@" &
+    local pid=$!
+    while kill -0 "$pid" 2> /dev/null; do
+        if [ "$ticks" -ge "$((limit * 10))" ]; then
+            kill -TERM "$pid" 2> /dev/null || true
+            sleep 1
+            kill -KILL "$pid" 2> /dev/null || true
+            wait "$pid" 2> /dev/null || true
+            return 124
+        fi
+        sleep 0.1
+        ticks=$((ticks + 1))
+    done
+    wait "$pid" || status=$?
+    return "$status"
+}
+
+# answers <url>: whether anything answers HTTP at the address within a second (any status counts)
+answers() {
+    local code
+    code=$(curl --insecure --silent --output /dev/null --max-time 1 --write-out '%{http_code}' "$1" 2> /dev/null || true)
+    [[ "$code" =~ ^[1-5][0-9][0-9]$ ]]
+}
+
+# wait_for <seconds> <url>: until the address answers, or the bound is spent
+wait_for() {
+    local limit=$1 url=$2 tries=0
+    until answers "$url"; do
+        tries=$((tries + 1))
+        [ "$tries" -lt "$limit" ] || return 1
+        sleep 1
+    done
+}
+
+# has_port <url>: whether the address names its port explicitly, as written (http://host:8080, http://[::1]:8080)
+has_port() {
+    [[ "$1" =~ ^https?://([^/:@]+|\[[0-9A-Fa-f:.]+\]):[0-9]+(/.*)?$ ]]
+}
+
+# port_in <url>: the port an address names explicitly, as written
+port_in() {
+    local authority=${1#*://}
+    authority=${authority%%/*}
+    printf '%s\n' "${authority##*:}"
+}
+
+# compose_owns <port>: whether this checkout's Compose project publishes the port for its running app, the php
+# service's HTTP or HTTPS port. Status: 0 its own, 1 another port, 2 the project's app is not up.
+compose_owns() {
+    local port=$1 target published answered=0 own=1
+    for target in 80 443; do
+        published=$(cd "$root" && bounded 30 docker compose port php "$target" 2> /dev/null) || continue
+        answered=1
+        if [ "$(printf '%s\n' "$published" | sed -n 's/^.*:\([0-9][0-9]*\)$/\1/p' | head -n 1)" = "$port" ]; then
+            own=0
+        fi
+    done
+    [ "$answered" = 1 ] || return 2
+    return "$own"
+}
+
+# port_of <`docker port` output>: the port published on 127.0.0.1
+port_of() {
+    printf '%s\n' "$1" | sed -n 's/^127\.0\.0\.1:\([0-9][0-9]*\)$/\1/p' | head -n 1
+}
+
+# version_of <node_modules directory>: the @playwright/test version installed there, or nothing
+version_of() {
+    bounded 30 node -p 'require(process.argv[1]).version' "$1/@playwright/test/package.json" 2> /dev/null || true
+}
+
+self_test() {
+    local cases=0 failures=0 scratch status start
+    check() { # check <case> <actual> <expected>
+        cases=$((cases + 1))
+        if [ "$2" != "$3" ]; then
+            failures=$((failures + 1))
+            printf 'FAIL self-test: %s\n    expected %s\n    actual   %s\n' "$1" "$3" "$2"
+        fi
+    }
+    check 'the loopback port' "$(port_of '127.0.0.1:49153')" 49153
+    check 'the loopback line among others' "$(port_of $'0.0.0.0:1111\n127.0.0.1:2222')" 2222
+    check 'no loopback port' "$(port_of '[::1]:3333')" ''
+    status=0; bounded 5 true || status=$?; check 'a command within its bound' "$status" 0
+    status=0; bounded 5 sh -c 'exit 3' || status=$?; check 'its own status' "$status" 3
+    start=$SECONDS; status=0; bounded 1 sleep 30 || status=$?
+    check 'a command past its bound' "$status:$((SECONDS - start < 5))" '124:1'
+    start=$SECONDS; status=0; wait_for 2 'http://127.0.0.1:9/' || status=$?
+    check 'an address that never answers' "$status:$((SECONDS - start < 6))" '1:1'
+    # inside the repository, where the caller can write (var/ may belong to the runtime container's user)
+    scratch=$(mktemp -d "$root/.browser-tests-self-test.XXXXXX")
+    mkdir -p "$scratch/old/@playwright/test" "$scratch/pinned/@playwright/test"
+    printf '{"version":"1.57.0"}\n' > "$scratch/old/@playwright/test/package.json"
+    printf '{"version":"%s"}\n' "$VERSION" > "$scratch/pinned/@playwright/test/package.json"
+    check 'the pinned version' "$(version_of "$scratch/pinned")" "$VERSION"
+    check 'another version' "$(version_of "$scratch/old")" 1.57.0
+    check 'no installation' "$(version_of "$scratch/none")" ''
+    status=0; APP_URL='' bash "${BASH_SOURCE[0]}" --grep x > /dev/null 2>&1 || status=$?
+    check 'no APP_URL given' "$status" 2
+    local host=localhost # the portless addresses below are built, so that none is written out in this file
+    status=0; APP_URL="https://$host" bash "${BASH_SOURCE[0]}" --grep x > /dev/null 2>&1 || status=$?
+    check 'an APP_URL without its port, refused before anything starts' "$status" 2
+    local url verdicts=''
+    for url in "http://$host:8080" "http://$host:8080/blank" "https://$host:443" 'http://[::1]:8080' \
+        "https://$host" "http://$host" "http://$host/" "http://$host:/" "ftp://$host:21"; do
+        if has_port "$url"; then verdicts+='y'; else verdicts+='n'; fi
+    done
+    check 'addresses with and without an explicit port' "$verdicts" yyyynnnnn
+    check 'the port an address names' "$(port_in "http://$host:18480/blank") $(port_in 'http://[::1]:8080')" '18480 8080'
+    # a stand-in docker that answers `docker compose port php <port>` from STAND_IN_PORTS, or fails as a project that
+    # is not up does
+    mkdir -p "$scratch/bin"
+    cat > "$scratch/bin/docker" <<'STAND_IN'
+#!/bin/sh
+[ "$1" = compose ] && [ "$2" = port ] && [ "$3" = php ] || exit 99
+[ -n "$STAND_IN_PORTS" ] || { echo 'no container found for php' >&2; exit 1; }
+for pair in $STAND_IN_PORTS; do
+    [ "${pair%%=*}" = "$4" ] && { echo "${pair#*=}"; exit 0; }
+done
+exit 1
+STAND_IN
+    chmod +x "$scratch/bin/docker"
+    status=0; PATH="$scratch/bin:$PATH" STAND_IN_PORTS='80=127.0.0.1:18480 443=127.0.0.1:18443' compose_owns 18480 || status=$?
+    check "the project's own port" "$status" 0
+    status=0; PATH="$scratch/bin:$PATH" STAND_IN_PORTS='80=127.0.0.1:18480 443=127.0.0.1:18443' compose_owns 8080 || status=$?
+    check 'another port, which some other server holds' "$status" 1
+    status=0; PATH="$scratch/bin:$PATH" STAND_IN_PORTS='' compose_owns 18480 || status=$?
+    check 'the project not up' "$status" 2
+    status=0; PATH="$scratch/bin:$PATH" STAND_IN_PORTS='' APP_URL="http://$host:18480" bash "${BASH_SOURCE[0]}" --grep x > /dev/null 2>&1 || status=$?
+    check 'a run refused while the project is not up' "$status" 2
+    rm -rf "$scratch"
+    if [ "$failures" -eq 0 ]; then
+        printf 'PASS self-test: %d cases\n' "$cases"
+        return 0
+    fi
+    printf 'self-test: %d of %d cases failed\n' "$failures" "$cases"
+    return 1
+}
+
+if [ "${1:-}" = --self-test ]; then
+    self_test
+    exit $?
+fi
+
+app_url=${APP_URL:-}
+if [ -z "$app_url" ]; then
+    say "set APP_URL to the app's address with its port, for example APP_URL=http://localhost:8080"
+    exit 2
+fi
+if ! has_port "$app_url"; then
+    say "APP_URL must name its port, as in http://localhost:8080: \"$app_url\" has none, and an address without one (or a redirect from it) can reach another server of this machine. Nothing was started."
+    exit 2
+fi
+app_port=$(port_in "$app_url")
+if [ "${APP_OUTSIDE_COMPOSE:-}" != 1 ]; then
+    owns=0
+    compose_owns "$app_port" || owns=$?
+    if [ "$owns" = 2 ]; then
+        say "this checkout's Compose project has no running app, so port $app_port may be another server's. Start it with docker compose up --wait, or set APP_OUTSIDE_COMPOSE=1 for an app run without Compose. Nothing was started."
+        exit 2
+    elif [ "$owns" = 1 ]; then
+        say "port $app_port is not one this checkout's Compose project publishes for its app (docker compose port php 80 or 443), so another server may answer there. Use the project's own port, or set APP_OUTSIDE_COMPOSE=1 for an app run without Compose. Nothing was started."
+        exit 2
+    fi
+fi
+modules="$root/node_modules"
+if [ ! -d "$modules/@playwright/test" ]; then
+    say "no node_modules/@playwright/test: run npm ci first"
+    exit 2
+fi
+modules=$(cd "$modules" && pwd -P)
+version=$(version_of "$modules")
+if [ "$version" != "$VERSION" ]; then
+    say "the suite's @playwright/test is ${version:-missing}, the pinned image's is $VERSION"
+    exit 2
+fi
+if ! bounded 60 docker image inspect "$IMAGE" > /dev/null 2>&1; then
+    say "pulling $IMAGE"
+    bounded "${BROWSER_PULL_TIMEOUT:-600}" docker pull --quiet "$IMAGE" > /dev/null || { say 'could not pull the pinned image'; exit 2; }
+fi
+container=$(bounded 120 docker run --detach --rm --init --publish 127.0.0.1::3000 --shm-size=256m --cap-drop=ALL \
+    --security-opt=no-new-privileges --user pwuser \
+    --mount "type=bind,source=$modules,target=/opt/browser/node_modules,readonly" \
+    "$IMAGE" node /opt/browser/node_modules/playwright/cli.js run-server --port 3000 --host 0.0.0.0) || {
+    say "could not start the pinned browser's server within 120 s"
+    exit 2
+}
+trap 'bounded 30 docker rm --force "$container" > /dev/null 2>&1 || true' EXIT
+port=$(port_of "$(bounded 30 docker port "$container" 3000/tcp)")
+if [ -z "$port" ] || ! wait_for "${BROWSER_READY_TIMEOUT:-60}" "http://127.0.0.1:$port/"; then
+    # What tells the causes apart: the port Docker reported, whether the server answers inside its container, and
+    # whether anything listens on that port on this machine (a published port nothing listens on is Docker's
+    # forwarding, not the server)
+    say "the browser server did not answer at http://127.0.0.1:${port:-?}/ within ${BROWSER_READY_TIMEOUT:-60} s"
+    say "docker port: $(bounded 30 docker port "$container" 2>&1 | tr '\n' ' ')"
+    say "inside the container: $(bounded 30 docker exec "$container" node -e "require('http').get('http://127.0.0.1:3000/', (r) => { console.log('answers', r.statusCode); }).on('error', (e) => { console.log('no answer', e.code); })" 2>&1 | tr '\n' ' ')"
+    if [ -n "$port" ] && command -v ss > /dev/null; then
+        say "listening on this machine at $port: $(ss -Hltn "sport = :$port" 2> /dev/null | tr '\n' ' ')"
+    fi
+    say "the container's last log lines:"
+    bounded 30 docker logs --tail 30 "$container" >&2 || true
+    exit 2
+fi
+if ! wait_for "${APP_READY_TIMEOUT:-60}" "$app_url"; then
+    say "the app does not answer at $app_url: start it with docker compose up --wait"
+    exit 2
+fi
+say "the pinned browser on 127.0.0.1:$port, the app at $app_url"
+status=0
+APP_URL=$app_url PW_BROWSER_WS_ENDPOINT="ws://127.0.0.1:$port/" \
+    bounded "${BROWSER_TESTS_TIMEOUT:-3600}" npx --no-install playwright test "$@" || status=$?
+exit "$status"

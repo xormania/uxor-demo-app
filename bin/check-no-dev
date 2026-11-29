@@ -1,0 +1,719 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+/*
+ * The production boot check: every package a page needs at run time is in `require`, so the app
+ * boots and renders without its development packages. In a temporary clone of HEAD it:
+ *
+ * - installs with `composer install --no-dev`, in production, with the production guard's opt-in and a fresh secret;
+ * - checks that no package of `require-dev` is installed, UXor's development package among them;
+ * - builds the stylesheet and the compiled assets as production does (tailwind:build --minify, asset-map:compile);
+ * - serves public/ and requests every route the app lists (`bin/console debug:router`) that takes GET: each must answer
+ *   200, the not-found page 404, and every stylesheet and import-map script those pages name must answer 200, as CSS
+ *   and as JavaScript. A route that takes no GET (the sign-out) is not requested, and the output says so.
+ *
+ * It runs in the app's runtime, like the install check:
+ *
+ *     docker compose run --rm --no-deps --entrypoint php php bin/check-no-dev [--keep]
+ *     docker compose run --rm --no-deps --entrypoint php php bin/check-no-dev --self-test
+ *
+ * It reads HEAD, not uncommitted edits, and writes only in a temporary directory, removed at the end unless --keep is
+ * given. Every step has a bound, a multiple of its time on a healthy run (see GIT_BOUND and those after it): a step
+ * past its bound is stopped and named. Exit: 0 passed; 1 failed; 2 could not run (a missing tool, the clone, the server
+ * not starting).
+ */
+
+/**
+ * The exit status, standard output and standard error of a command, run without a shell. Its output goes to temporary
+ * files, not pipes, so a child that writes more than a pipe holds can never block. It is stopped once $timeout seconds
+ * have passed: its status is then 124, and its standard error ends with a line saying so.
+ *
+ * @return array{int, string, string}
+ */
+function run(array $command, string $cwd, array $env = [], int $timeout = 300): array
+{
+    $out = tmpfile();
+    $err = tmpfile();
+    $pipes = [];
+    $process = proc_open($command, [0 => ['file', '/dev/null', 'r'], 1 => $out, 2 => $err], $pipes, $cwd, [] === $env ? null : $env + getenv());
+    if (!is_resource($process)) {
+        return [127, '', 'could not start '.$command[0]];
+    }
+    $deadline = microtime(true) + $timeout;
+    $stopped = false;
+    while (true) {
+        $state = proc_get_status($process);
+        if (!$state['running']) {
+            $status = (int) $state['exitcode'];
+            break;
+        }
+        if (microtime(true) >= $deadline) {
+            proc_terminate($process, 15);
+            for ($i = 0; $i < 50 && proc_get_status($process)['running']; ++$i) {
+                usleep(100_000);
+            }
+            if (proc_get_status($process)['running']) {
+                proc_terminate($process, 9);
+            }
+            [$status, $stopped] = [124, true];
+            break;
+        }
+        usleep(5_000);
+    }
+    proc_close($process);
+    rewind($out);
+    rewind($err);
+    $stdout = (string) stream_get_contents($out);
+    $stderr = (string) stream_get_contents($err);
+    fclose($out);
+    fclose($err);
+    if ($stopped) {
+        $stderr .= \sprintf("\n[stopped after %d s without exiting: %s]", $timeout, implode(' ', array_slice($command, 0, 3)));
+    }
+
+    return [$status, $stdout, $stderr];
+}
+
+/**
+ * This script again, in one of its probe modes, under a bound of its own that does not rely on run(): whether it ended
+ * within $limit seconds, and what it printed.
+ *
+ * @return array{bool, string}
+ */
+function probe(string $mode, int $limit): array
+{
+    $log = (string) tempnam(sys_get_temp_dir(), 'probe-');
+    $process = proc_open([PHP_BINARY, __FILE__, '--probe='.$mode], [0 => ['file', '/dev/null', 'r'], 1 => ['file', $log, 'w'], 2 => ['file', $log, 'a']], $pipes);
+    $ended = false;
+    for ($deadline = microtime(true) + $limit; microtime(true) < $deadline; usleep(50_000)) {
+        if (!proc_get_status($process)['running']) {
+            $ended = true;
+            break;
+        }
+    }
+    if (!$ended) {
+        proc_terminate($process, 9);
+    }
+    proc_close($process);
+    $printed = (string) file_get_contents($log);
+    unlink($log);
+
+    return [$ended, $printed];
+}
+
+/**
+ * The arguments, read by hand: getopt() skips an option it does not know, an option without its value and everything
+ * after the first plain argument, without a word, and takes the last of an option given twice. Every argument must be
+ * one of these options, given once, and nothing else.
+ *
+ * @param list<string> $valued options that take a value
+ * @param list<string> $flags options that take none
+ * @return array{array<string, string|true>, ?string} [the options, what is wrong]
+ */
+function arguments(array $given, array $valued, array $flags): array
+{
+    $options = [];
+    for ($i = 0; $i < count($given); ++$i) {
+        $argument = $given[$i];
+        [$name, $value] = str_contains($argument, '=') ? explode('=', $argument, 2) : [$argument, null];
+        $key = substr($name, 2);
+        if (!str_starts_with($name, '--') || (!in_array($key, $valued, true) && !in_array($key, $flags, true))) {
+            return [[], (str_starts_with($argument, '-') ? 'unknown argument ' : 'unexpected argument ').$argument];
+        }
+        if (array_key_exists($key, $options)) {
+            return [[], '--'.$key.' is given twice'];
+        }
+        if (in_array($key, $flags, true)) {
+            if (null !== $value) {
+                return [[], '--'.$key.' takes no value'];
+            }
+            $options[$key] = true;
+            continue;
+        }
+        if (null === $value) {
+            $value = $given[$i + 1] ?? null;
+            if (null === $value || str_starts_with($value, '-')) {
+                return [[], '--'.$key.' needs a value'];
+            }
+            ++$i;
+        }
+        if ('' === $value) {
+            return [[], '--'.$key.' needs a value'];
+        }
+        $options[$key] = $value;
+    }
+
+    return [$options, null];
+}
+
+/**
+ * This script again with $arguments, under a bound and with CHECK_SELF_TEST_NESTED set, so that a self-test it starts
+ * skips the cases that start it again: its exit status (-1 when it did not end within $limit seconds) and the first
+ * line of its standard error, which gives the reason for a refusal.
+ *
+ * @return array{int, string}
+ */
+function runSelf(array $arguments, int $limit): array
+{
+    $errors = tmpfile();
+    $process = proc_open([PHP_BINARY, __FILE__, ...$arguments], [0 => ['file', '/dev/null', 'r'], 1 => ['file', '/dev/null', 'w'], 2 => $errors], $pipes, null, ['CHECK_SELF_TEST_NESTED' => '1'] + getenv());
+    $status = -1;
+    for ($deadline = microtime(true) + $limit; microtime(true) < $deadline; usleep(20_000)) {
+        $state = proc_get_status($process);
+        if (!$state['running']) {
+            $status = (int) $state['exitcode'];
+            break;
+        }
+    }
+    if (-1 === $status) {
+        proc_terminate($process, 9);
+    }
+    proc_close($process);
+    rewind($errors);
+    $first = strtok((string) stream_get_contents($errors), "\n");
+    fclose($errors);
+
+    return [$status, false === $first ? '' : $first];
+}
+
+/** The probe modes: run() on a child that floods its standard error, and on one that does not end by itself. */
+function probeMode(string $mode): int
+{
+    if ('flood' === $mode) {
+        [$status, $out, $err] = run([PHP_BINARY, '-r', 'fwrite(STDERR, str_repeat("x", 300000)); echo "done";'], sys_get_temp_dir());
+        echo json_encode([$status, $out, strlen($err)]);
+
+        return 0;
+    }
+    $start = microtime(true);
+    [$status, , $err] = run([PHP_BINARY, '-r', 'sleep(60);'], sys_get_temp_dir(), [], 2);
+    echo json_encode([$status, microtime(true) - $start < 6, str_contains($err, 'stopped after 2 s')]);
+
+    return 0;
+}
+
+function tail(string $text, int $lines = 20): string
+{
+    return implode("\n", array_slice(explode("\n", rtrim($text)), -$lines));
+}
+
+function removeTree(string $path): void
+{
+    if (is_link($path) || is_file($path)) {
+        unlink($path);
+
+        return;
+    }
+    if (!is_dir($path)) {
+        return;
+    }
+    foreach (scandir($path) ?: [] as $name) {
+        if ('.' !== $name && '..' !== $name) {
+            removeTree($path.'/'.$name);
+        }
+    }
+    rmdir($path);
+}
+
+/** The status code of an HTTP response's first header line, or 0 when there is none. */
+function statusOf(array $headers): int
+{
+    return preg_match('#^HTTP/\S+\s+(\d{3})#', (string) ($headers[0] ?? ''), $match) ? (int) $match[1] : 0;
+}
+
+/** A header's value, by name, from the last response in $headers (after any redirect). */
+function headerOf(array $headers, string $name): ?string
+{
+    $value = null;
+    foreach ($headers as $line) {
+        if (str_starts_with((string) $line, 'HTTP/')) {
+            $value = null;
+        } elseif (preg_match('/^'.preg_quote($name, '/').':\s*(.*)$/i', (string) $line, $match)) {
+            $value = trim($match[1]);
+        }
+    }
+
+    return $value;
+}
+
+/** @return list<string> the href of every stylesheet link in the document's head, as written */
+function stylesheets(string $html): array
+{
+    $document = \Dom\HTMLDocument::createFromString($html, LIBXML_NOERROR);
+    $hrefs = [];
+    foreach ($document->querySelectorAll('head link[rel~="stylesheet"][href]') as $link) {
+        $hrefs[] = (string) $link->getAttribute('href');
+    }
+
+    return $hrefs;
+}
+
+/** A link's address on the local server: an absolute path or URL on that server, or a path relative to the page. */
+function resolve(string $base, string $href): ?string
+{
+    if (preg_match('#^[a-z][a-z0-9+.-]*:#i', $href) || str_starts_with($href, '//')) {
+        return str_starts_with($href, $base.'/') ? $href : null;
+    }
+
+    return $base.(str_starts_with($href, '/') ? $href : '/'.$href);
+}
+
+/** The one page that must answer 404: the app's not-found page. Every other page must answer 200. */
+const NOT_FOUND = '/not-found';
+
+/**
+ * Each step's bound, in seconds: a multiple of the step's time on a healthy run (measured in the runtime, 29 Nov: each
+ * git step and the asset compile under 0.1 s, composer install 2.7 s, tailwind:build 8.2 s with its binary's download,
+ * each request under 0.15 s). A step past its bound is stopped and named.
+ */
+const GIT_BOUND = 60;
+const COMPOSER_BOUND = 300;
+const BUILD_BOUNDS = ['tailwind:build' => 120, 'asset-map:compile' => 60];
+const ROUTER_BOUND = 30;
+const REQUEST_BOUND = 5;
+
+/**
+ * The routes `debug:router` lists, as requests: each route that takes GET (or any method) and has no parameter, with
+ * the status it must answer. A route that takes no GET is not requested, and a note says so; a GET route with a
+ * parameter fails, since the check has no value to give it.
+ *
+ * @param array<string, array<string, mixed>> $listed
+ * @return array{list<array{string, int}>, list<string>, list<array{kind: string, path: string, detail: string}>}
+ */
+function routeTargets(array $listed): array
+{
+    [$targets, $notes, $problems] = [[], [], []];
+    foreach ($listed as $name => $route) {
+        $path = (string) ($route['path'] ?? '');
+        $methods = strtoupper((string) ($route['method'] ?? 'ANY'));
+        if ('ANY' !== $methods && !in_array('GET', explode('|', $methods), true)) {
+            $notes[] = \sprintf('not requested: %s (%s %s), which takes no GET', $name, $methods, $path);
+            continue;
+        }
+        if (str_contains($path, '{')) {
+            $problems[] = ['kind' => 'route', 'path' => (string) $name, 'detail' => $path.' takes GET and a parameter, and the check has no value to give it'];
+            continue;
+        }
+        $targets[] = [$path, NOT_FOUND === $path ? 404 : 200];
+    }
+    if ([] === $targets && [] === $problems) {
+        $problems[] = ['kind' => 'route', 'path' => 'debug:router', 'detail' => 'lists no route to request'];
+    }
+
+    return [$targets, $notes, $problems];
+}
+
+/** @return list<string> the stylesheets an inline (data:) module links: the href of each, as AssetMapper writes it */
+function inlineStylesheets(string $address): array
+{
+    [$header, $payload] = explode(',', $address, 2) + [1 => ''];
+    $code = str_contains(strtolower($header), ';base64') ? (string) base64_decode($payload, true) : rawurldecode($payload);
+    preg_match_all('/\\bhref\\s*:\\s*(["\'`])(.*?)\\1/s', $code, $matches);
+
+    return array_values(array_unique($matches[2]));
+}
+
+/** @return list<string> every address the document's import map names, in its imports and its scopes, as written */
+function importmapScripts(string $html): array
+{
+    $document = \Dom\HTMLDocument::createFromString($html, LIBXML_NOERROR);
+    $found = [];
+    foreach ($document->querySelectorAll('script[type="importmap"]') as $script) {
+        $map = json_decode((string) $script->textContent, true);
+        $groups = is_array($map) ? [(array) ($map['imports'] ?? []), ...array_values(array_filter((array) ($map['scopes'] ?? []), 'is_array'))] : [];
+        foreach ($groups as $group) {
+            foreach ($group as $address) {
+                if (is_string($address)) {
+                    $found[] = $address;
+                }
+            }
+        }
+    }
+
+    return array_values(array_unique($found));
+}
+
+/**
+ * Each request on the local server: its status as expected, and, for each page that answers so, every stylesheet in its
+ * head (200 as text/css) and every script its import map names (200 as JavaScript). An asset several pages name is
+ * requested once.
+ *
+ * @param list<array{string, int}> $targets
+ * @return list<array{kind: string, path: string, detail: string}>
+ */
+function pageProblems(string $base, array $targets): array
+{
+    [$problems, $assets] = [[], []];
+    foreach ($targets as [$path, $expected]) {
+        [$status, , $body] = fetch($base.$path);
+        if ($expected !== $status) {
+            $problems[] = ['kind' => 'status', 'path' => $path, 'detail' => 0 === $status ? \sprintf('expected %d, nothing answered within %d s', $expected, REQUEST_BOUND) : \sprintf('expected %d, answered %d', $expected, $status)];
+            continue;
+        }
+        $hrefs = stylesheets($body);
+        if ([] === $hrefs) {
+            $problems[] = ['kind' => 'stylesheet', 'path' => $path, 'detail' => 'expected a stylesheet link in the head, found none'];
+        }
+        foreach ($hrefs as $href) {
+            $assets['stylesheet '.$href] ??= ['stylesheet', $href, $path];
+        }
+        foreach (importmapScripts($body) as $address) {
+            if (str_starts_with(strtolower($address), 'data:')) {
+                // an inline module, which nothing requests: AssetMapper writes one for each CSS file a script imports,
+                // and it links that file, a stylesheet the page loads
+                foreach (inlineStylesheets($address) as $href) {
+                    $assets['stylesheet '.$href] ??= ['stylesheet', $href, $path];
+                }
+                continue;
+            }
+            $assets['script '.$address] ??= ['script', $address, $path];
+        }
+    }
+    foreach ($assets as [$kind, $address, $page]) {
+        $url = resolve($base, $address);
+        if (null === $url) {
+            $problems[] = ['kind' => $kind, 'path' => $address, 'detail' => 'named by '.$page.', and not served by the app'];
+            continue;
+        }
+        [$status, $headers] = fetch($url);
+        $type = strtolower((string) headerOf($headers, 'Content-Type'));
+        $media = trim(explode(';', $type)[0]);
+        $wanted = 'stylesheet' === $kind ? ['text/css'] : ['text/javascript', 'application/javascript'];
+        if (200 !== $status || !in_array($media, $wanted, true)) {
+            $problems[] = ['kind' => $kind, 'path' => $address, 'detail' => 0 === $status ? \sprintf('named by %s: expected 200 as %s, nothing answered within %d s', $page, $wanted[0], REQUEST_BOUND) : \sprintf('named by %s: expected 200 as %s, answered %d as "%s"', $page, $wanted[0], $status, $type)];
+        }
+    }
+
+    return $problems;
+}
+
+/** @return array{int, array<int, string>, string} the status, the headers and the body of a GET */
+function fetch(string $url): array
+{
+    $context = stream_context_create(['http' => ['method' => 'GET', 'ignore_errors' => true, 'timeout' => REQUEST_BOUND, 'follow_location' => 0]]);
+    $body = @file_get_contents($url, false, $context);
+    $headers = $http_response_header ?? [];
+
+    return [statusOf($headers), $headers, false === $body ? '' : $body];
+}
+
+final class Phase
+{
+    /** @var list<array{kind: string, path: string, detail: string}> */
+    public array $problems = [];
+    public string $status = 'PASS';
+    public string $why = '';
+    /** @var list<string> what a reader of the line must know: what the phase did not request */
+    public array $notes = [];
+
+    public function __construct(public readonly string $name)
+    {
+    }
+
+    public function error(string $why): self
+    {
+        $this->status = 'ERROR';
+        $this->why = $why;
+
+        return $this;
+    }
+
+    public function skip(string $why): self
+    {
+        $this->status = 'SKIP';
+        $this->why = $why;
+
+        return $this;
+    }
+
+    public function fail(string $kind, string $path, string $detail): self
+    {
+        $this->problems[] = ['kind' => $kind, 'path' => $path, 'detail' => $detail];
+        if ('PASS' === $this->status) {
+            $this->status = 'FAIL';
+        }
+
+        return $this;
+    }
+
+    public function line(): string
+    {
+        return (match ($this->status) {
+            'PASS' => 'PASS '.$this->name,
+            'FAIL' => \sprintf('FAIL %s: %d problem(s)', $this->name, count($this->problems))
+                .implode('', array_map(static fn (array $p): string => \sprintf("\n  %s  %s: %s", $p['kind'], $p['path'], str_replace("\n", "\n      ", $p['detail'])), $this->problems)),
+            default => \sprintf('%s %s: %s', $this->status, $this->name, $this->why),
+        }).implode('', array_map(static fn (string $note): string => "\n  note: ".$note, $this->notes));
+    }
+}
+
+function check(string $root, string $tmp): array
+{
+    $skipAll = static fn (array $phases, array $names, string $why): array => [...$phases, ...array_map(static fn (string $name): Phase => (new Phase($name))->skip($why), $names)];
+    $phases = [];
+    $phases[] = $install = new Phase('install');
+    $app = $tmp.'/app';
+    [$status, $head, $err] = run(['git', '-c', 'safe.directory=*', '-C', $root, 'rev-parse', '--verify', 'HEAD^{commit}'], $root, [], GIT_BOUND);
+    if (0 !== $status) {
+        $install->error('not a Git checkout with a commit: '.$root.' (in the runtime container, a linked worktree\'s Git directory is outside the workspace: use a plain clone)');
+
+        return $skipAll($phases, ['dev-free', 'build', 'routes'], 'needs install');
+    }
+    [$status, , $err] = run(['git', '-c', 'safe.directory=*', 'clone', '--quiet', '--no-checkout', $root, $app], $tmp, [], GIT_BOUND);
+    if (0 !== $status || 0 !== run(['git', '-C', $app, 'checkout', '--quiet', '--detach', trim($head)], $app, [], GIT_BOUND)[0]) {
+        $install->error('could not clone HEAD: '.tail($err, 3));
+
+        return $skipAll($phases, ['dev-free', 'build', 'routes'], 'needs install');
+    }
+    // Production, as a deployment runs it: the guard's opt-in and a secret no file holds
+    $env = ['APP_ENV' => 'prod', 'APP_DEBUG' => '0', 'UXOR_DEMO_ALLOW_PRODUCTION' => '1', 'APP_SECRET' => bin2hex(random_bytes(32))];
+    [$status, $out, $err] = run(['composer', 'install', '--no-dev', '--no-interaction', '--no-progress', '--optimize-autoloader'], $app, $env, COMPOSER_BOUND);
+    if (0 !== $status) {
+        $install->fail('composer', 'composer install --no-dev', \sprintf('exited %d:%s', $status, "\n".tail($out."\n".$err, 15)));
+
+        return $skipAll($phases, ['dev-free', 'build', 'routes'], 'needs install');
+    }
+
+    $phases[] = $devFree = new Phase('dev-free');
+    $manifest = json_decode((string) file_get_contents($app.'/composer.json'), true);
+    $installedJson = json_decode((string) @file_get_contents($app.'/vendor/composer/installed.json'), true);
+    $installed = array_column(is_array($installedJson) ? ($installedJson['packages'] ?? $installedJson) : [], 'name');
+    foreach (array_keys((array) ($manifest['require-dev'] ?? [])) as $package) {
+        if (in_array($package, $installed, true)) {
+            $devFree->fail('dev-package', $package, 'is in require-dev, and the --no-dev install installed it');
+        }
+    }
+
+    $phases[] = $build = new Phase('build');
+    foreach ([['tailwind:build', '--minify'], ['asset-map:compile']] as $command) {
+        [$status, $out, $err] = run([PHP_BINARY, 'bin/console', ...$command, '--no-interaction'], $app, $env, BUILD_BOUNDS[$command[0]]);
+        if (0 !== $status) {
+            $build->fail('build', 'bin/console '.implode(' ', $command), \sprintf('exited %d:%s', $status, "\n".tail($out."\n".$err, 15)));
+        }
+    }
+    if ('PASS' !== $build->status) {
+        return $skipAll($phases, ['routes'], 'needs build');
+    }
+
+    $phases[] = $dashboard = new Phase('routes');
+    [$status, $out, $err] = run([PHP_BINARY, 'bin/console', 'debug:router', '--format=json', '--no-interaction'], $app, $env, ROUTER_BOUND);
+    $listed = json_decode($out, true);
+    if (0 !== $status || !is_array($listed)) {
+        $dashboard->error(\sprintf('bin/console debug:router exited %d without a JSON list: %s', $status, tail($out."\n".$err, 5)));
+
+        return $phases;
+    }
+    [$targets, $notes, $problems] = routeTargets($listed);
+    $dashboard->notes = $notes;
+    foreach ($problems as $p) {
+        $dashboard->fail($p['kind'], $p['path'], $p['detail']);
+    }
+    $probe = stream_socket_server('tcp://127.0.0.1:0');
+    $port = (int) substr(strrchr((string) stream_socket_get_name($probe, false), ':'), 1);
+    fclose($probe);
+    $base = 'http://127.0.0.1:'.$port;
+    // PHP's built-in server passes the process environment to the app only with this variables_order
+    $log = $tmp.'/server.log';
+    $server = proc_open([PHP_BINARY, '-d', 'variables_order=EGPCS', '-S', '127.0.0.1:'.$port, '-t', 'public'], [0 => ['pipe', 'r'], 1 => ['file', $log, 'a'], 2 => ['file', $log, 'a']], $pipes, $app, $env + getenv());
+    try {
+        $ready = false;
+        for ($i = 0; $i < 100 && !$ready; ++$i) {
+            $socket = @fsockopen('127.0.0.1', $port, $errno, $errstr, 0.2);
+            if (false !== $socket) {
+                fclose($socket);
+                $ready = true;
+            } else {
+                usleep(100_000);
+            }
+        }
+        if (!$ready) {
+            $dashboard->error('the server did not start: '.tail((string) @file_get_contents($log), 5));
+
+            return $phases;
+        }
+        foreach (pageProblems($base, $targets) as $p) {
+            $dashboard->fail($p['kind'], $p['path'], $p['detail']);
+        }
+    } finally {
+        proc_terminate($server);
+        proc_close($server);
+    }
+
+    return $phases;
+}
+
+/** The parsing on fixtures, offline. */
+function selfTest(): int
+{
+    $failures = [];
+    $cases = 0;
+    $expect = static function (string $case, mixed $actual, mixed $expected) use (&$failures, &$cases): void {
+        ++$cases;
+        if ($actual !== $expected) {
+            $failures[] = \sprintf("%s\n    expected %s\n    actual   %s", $case, json_encode($expected), json_encode($actual));
+        }
+    };
+    // the script as it is called: every argument one that the mode understands, given once, and nothing else. Each case
+    // names the reason it expects, so that one refusal cannot stand in for another: every refusal exits 2.
+    if (false === getenv('CHECK_SELF_TEST_NESTED')) {
+        foreach ([
+            'a misspelt --self-test, refused' => [['--self-test', '--self_test'], 'unknown argument --self_test'],
+            'a misspelt --keep, refused' => [['--self-test', '--kep'], 'unknown argument --kep'],
+            'a plain argument, refused' => [['--self-test', 'stray'], 'unexpected argument stray'],
+            '--probe without its value, refused' => [['--self-test', '--probe'], '--probe needs a value'],
+            '--probe with an empty value, refused' => [['--self-test', '--probe='], '--probe needs a value'],
+            '--keep with a value, refused' => [['--self-test', '--keep=yes'], '--keep takes no value'],
+            '--probe given twice, refused' => [['--probe=flood', '--probe=flood'], '--probe is given twice'],
+            '--self-test given twice, refused' => [['--self-test', '--self-test'], '--self-test is given twice'],
+            '--keep with --self-test, refused' => [['--self-test', '--keep'], '--self-test takes no other argument'],
+            '--probe with another argument, refused' => [['--probe=flood', '--keep'], '--probe takes no other argument'],
+            'an unknown probe, refused' => [['--probe=other'], 'unknown probe other'],
+        ] as $case => [$arguments, $reason]) {
+            $expect($case, runSelf($arguments, 60), [2, 'check-no-dev: '.$reason]);
+        }
+    }
+
+    // run() on children that test its two failure modes, each in a bounded probe: an end, never a hang
+    [$ended, $printed] = probe('flood', 15);
+    $expect('a child writing 300 KB to standard error ends with its result', [$ended, json_decode($printed, true)], [true, [0, 'done', 300000]]);
+    [$ended, $printed] = probe('stall', 15);
+    $expect('a child that does not end is stopped at its bound', [$ended, json_decode($printed, true)], [true, [124, true, true]]);
+
+    // the routes phase: the routes debug:router lists, as requests
+    $expect('routes: each GET route, the not-found page for 404', routeTargets([
+        'app_demo' => ['path' => '/', 'method' => 'GET'], 'app_demo_login' => ['path' => '/login', 'method' => 'GET|POST'],
+        'app_demo_not_found' => ['path' => '/not-found', 'method' => 'GET'], 'any' => ['path' => '/any', 'method' => 'ANY'],
+    ]), [[['/', 200], ['/login', 200], ['/not-found', 404], ['/any', 200]], [], []]);
+    $expect('routes: a route that takes no GET is not requested, and said so', routeTargets([
+        'app_demo' => ['path' => '/', 'method' => 'GET'], 'app_demo_logout' => ['path' => '/logout', 'method' => 'POST'],
+    ]), [[['/', 200]], ['not requested: app_demo_logout (POST /logout), which takes no GET'], []]);
+    [, , $problems] = routeTargets(['app_demo' => ['path' => '/', 'method' => 'GET'], 'item' => ['path' => '/item/{id}', 'method' => 'GET']]);
+    $expect('routes: a GET route with a parameter fails, named', array_map(static fn (array $p): string => $p['kind'].' '.$p['path'], $problems), ['route item']);
+    [, , $problems] = routeTargets([]);
+    $expect('routes: no route to request fails', array_map(static fn (array $p): string => $p['kind'].' '.$p['path'], $problems), ['route debug:router']);
+    $expect('the import map\'s scripts, in its imports and scopes', importmapScripts('<html><head><script type="importmap">{"imports":{"app":"/assets/app-1.js","b":"/assets/b-1.js"},"scopes":{"/assets/":{"c":"/assets/c-1.js"}}}</script></head></html>'), ['/assets/app-1.js', '/assets/b-1.js', '/assets/c-1.js']);
+
+    // the requests, over a fake app on loopback that answers each path as the case's plan says
+    $site = sys_get_temp_dir().'/no-dev-pages-'.bin2hex(random_bytes(6));
+    mkdir($site);
+    file_put_contents($site.'/router.php', <<<'ROUTER'
+        <?php
+        $plan = json_decode((string) file_get_contents(__DIR__.'/plan.json'), true);
+        [$status, $type, $body, $delay] = ($plan[(string) parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH)] ?? [404, 'text/html', 'not found']) + [3 => 0];
+        sleep($delay);
+        http_response_code($status);
+        header('Content-Type: '.$type);
+        echo $body;
+        ROUTER);
+    $probe = stream_socket_server('tcp://127.0.0.1:0');
+    $port = (int) substr(strrchr((string) stream_socket_get_name($probe, false), ':'), 1);
+    fclose($probe);
+    $server = proc_open([PHP_BINARY, '-S', '127.0.0.1:'.$port, '-t', $site, $site.'/router.php'], [0 => ['pipe', 'r'], 1 => ['file', '/dev/null', 'a'], 2 => ['file', '/dev/null', 'a']], $pipes);
+    try {
+        for ($i = 0; $i < 100 && false === ($socket = @fsockopen('127.0.0.1', $port, $errno, $errstr, 0.2)); ++$i) {
+            usleep(100_000);
+        }
+        if (is_resource($socket ?? null)) {
+            fclose($socket);
+        }
+        $head = '<link rel="stylesheet" href="/assets/styles/app-1.css"><script type="importmap">{"imports":{"app":"/assets/app-1.js"}}</script>';
+        $page = static fn (string $head): string => '<!DOCTYPE html><html><head><title>x</title>'.$head.'</head><body>x</body></html>';
+        $good = [
+            '/' => [200, 'text/html', $page($head)], '/login' => [200, 'text/html', $page($head)], '/not-found' => [404, 'text/html', $page($head)],
+            '/assets/styles/app-1.css' => [200, 'text/css', 'a{}'], '/assets/app-1.js' => [200, 'text/javascript; charset=UTF-8', ''],
+        ];
+        $pages = static function (array $changes) use ($site, $port, $good): array {
+            file_put_contents($site.'/plan.json', json_encode(array_replace($good, $changes)));
+
+            return array_map(static fn (array $p): string => $p['kind'].' '.$p['path'], pageProblems('http://127.0.0.1:'.$port, [['/', 200], ['/login', 200], ['/not-found', 404]]));
+        };
+        $expect('pages: every page, stylesheet and import-map script answering passes', $pages([]), []);
+        $expect('pages: a page answering otherwise fails, named', $pages(['/login' => [500, 'text/html', 'error']]), ['status /login']);
+        $expect('pages: a not-found page answering 200 fails', $pages(['/not-found' => [200, 'text/html', $page($head)]]), ['status /not-found']);
+        $expect('pages: an inner page that names no stylesheet fails, named', $pages(['/login' => [200, 'text/html', $page('<script type="importmap">{"imports":{"app":"/assets/app-1.js"}}</script>')]]), ['stylesheet /login']);
+        $expect('pages: an inner page\'s own import-map script is requested', $pages(['/login' => [200, 'text/html', $page('<link rel="stylesheet" href="/assets/styles/app-1.css"><script type="importmap">{"imports":{"app":"/assets/app-1.js","login":"/assets/login-1.js"}}</script>')]]), ['script /assets/login-1.js']);
+        $expect('pages: a stylesheet answering 404 as CSS fails', $pages(['/assets/styles/app-1.css' => [404, 'text/css', '']]), ['stylesheet /assets/styles/app-1.css']);
+        $expect('pages: a stylesheet answering as text fails', $pages(['/assets/styles/app-1.css' => [200, 'text/plain', 'a{}']]), ['stylesheet /assets/styles/app-1.css']);
+        $expect('pages: an import-map script answering 404 as JavaScript fails', $pages(['/assets/app-1.js' => [404, 'text/javascript', '']]), ['script /assets/app-1.js']);
+        $expect('pages: an import-map script answering as HTML fails', $pages(['/assets/app-1.js' => [200, 'text/html', '']]), ['script /assets/app-1.js']);
+        $inline = '<link rel="stylesheet" href="/assets/styles/app-1.css"><script type="importmap">{"imports":{"app":"/assets/app-1.js","a.css":"data:application/javascript,","b.css":"data:application/javascript,document.head.appendChild(Object.assign(document.createElement(`link`),{rel:`stylesheet`,href:`/assets/vendor/b-1.css`}))"}}</script>';
+        $expect('pages: an inline module is not requested, and the stylesheet it links answers', $pages(['/' => [200, 'text/html', $page($inline)], '/assets/vendor/b-1.css' => [200, 'text/css', 'b{}']]), []);
+        $expect('pages: a stylesheet an inline module links that does not answer fails', $pages(['/' => [200, 'text/html', $page($inline)]]), ['stylesheet /assets/vendor/b-1.css']);
+        // last, since the fake app answers one request at a time: a page that answers after 7 s, past the bound of 5 s
+        file_put_contents($site.'/plan.json', json_encode(array_replace($good, ['/slow' => [200, 'text/html', $page($head), 7]])));
+        $late = pageProblems('http://127.0.0.1:'.$port, [['/slow', 200]]);
+        $expect('pages: a request past its bound fails, named, saying so', [array_map(static fn (array $p): string => $p['kind'].' '.$p['path'], $late), str_contains((string) ($late[0]['detail'] ?? ''), 'nothing answered within 5 s')], [['status /slow'], true]);
+    } finally {
+        proc_terminate($server);
+        proc_close($server);
+        removeTree($site);
+    }
+
+    $expect('a status line', statusOf(['HTTP/1.1 404 Not Found', 'Content-Type: text/html']), 404);
+    $expect('no response', statusOf([]), 0);
+    $expect('the last response\'s header', headerOf(['HTTP/1.1 301 Moved', 'Content-Type: text/html', 'HTTP/1.1 200 OK', 'content-type: text/css; charset=UTF-8'], 'Content-Type'), 'text/css; charset=UTF-8');
+    $expect('a header the last response lacks', headerOf(['HTTP/1.1 301 Moved', 'Content-Type: text/html', 'HTTP/1.1 200 OK'], 'Content-Type'), null);
+    $page = '<!DOCTYPE html><html><head><link rel="preload" href="/a.js"><link rel="stylesheet" href="/assets/styles/app-1a2b.css">'
+        .'<link rel="alternate stylesheet" href="dark.css"></head><body><link rel="stylesheet" href="/late.css"></body></html>';
+    $expect('the stylesheets in the head', stylesheets($page), ['/assets/styles/app-1a2b.css', 'dark.css']);
+    $expect('a page without one', stylesheets('<html><head><title>x</title></head></html>'), []);
+    $expect('an absolute path', resolve('http://127.0.0.1:8000', '/assets/app.css'), 'http://127.0.0.1:8000/assets/app.css');
+    $expect('a relative path', resolve('http://127.0.0.1:8000', 'styles/app.css'), 'http://127.0.0.1:8000/styles/app.css');
+    $expect('another origin', resolve('http://127.0.0.1:8000', 'https://cdn.example/app.css'), null);
+    $expect('a protocol-relative address', resolve('http://127.0.0.1:8000', '//cdn.example/app.css'), null);
+
+    foreach ($failures as $failure) {
+        echo 'FAIL self-test: ', $failure, "\n";
+    }
+    echo [] === $failures ? \sprintf("PASS self-test: %d cases\n", $cases) : \sprintf("self-test: %d of %d cases failed\n", count($failures), $cases);
+
+    return [] === $failures ? 0 : 1;
+}
+
+[$options, $wrong] = arguments(array_slice($argv, 1), ['probe'], ['keep', 'self-test']);
+foreach (['self-test', 'probe'] as $mode) {
+    if (null === $wrong && isset($options[$mode]) && 1 !== count($options)) {
+        $wrong = '--'.$mode.' takes no other argument';
+    }
+}
+if (null === $wrong && isset($options['probe']) && !in_array($options['probe'], ['flood', 'stall'], true)) {
+    $wrong = 'unknown probe '.$options['probe'];
+}
+if (null !== $wrong) {
+    fwrite(STDERR, 'check-no-dev: '.$wrong."\nUsage: php bin/check-no-dev [--keep]\n       php bin/check-no-dev --self-test\n");
+    exit(2);
+}
+if (isset($options['probe'])) {
+    exit(probeMode((string) $options['probe']));
+}
+if (isset($options['self-test'])) {
+    exit(selfTest());
+}
+$root = dirname(__DIR__);
+$tmp = sys_get_temp_dir().'/uxor-no-dev-check-'.bin2hex(random_bytes(6));
+mkdir($tmp, 0700);
+try {
+    $phases = check($root, $tmp);
+} finally {
+    if (isset($options['keep'])) {
+        echo 'Kept: ', $tmp, "\n";
+    } else {
+        removeTree($tmp);
+    }
+}
+foreach ($phases as $phase) {
+    echo $phase->line(), "\n";
+}
+$statuses = array_map(static fn (Phase $phase): string => $phase->status, $phases);
+if (in_array('ERROR', $statuses, true)) {
+    echo "production boot check: could not run\n";
+    exit(2);
+}
+if (in_array('FAIL', $statuses, true)) {
+    echo "production boot check: failed\n";
+    exit(1);
+}
+echo "production boot check: passed\n";
+exit(0);
