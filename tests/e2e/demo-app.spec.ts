@@ -13,6 +13,13 @@ import { test, expect, expectA11y, collectAutocompleteAssetRequests, controllers
 import { observeTurbo, turboOperation } from './transitions';
 import { demoRoutePaths, showcase } from './routes';
 
+test('the forgot-password block confirms without telling whether the account exists', async ({ page }) => {
+    await page.goto('/forgot-password');
+    await page.getByRole('textbox', { name: 'Email' }).fill('nobody@example.com');
+    await page.getByRole('button', { name: 'Send the reset link' }).click();
+    await expect(page.getByText('If an account exists for that email address')).toBeVisible();
+});
+
 test('the not-found block answers 404 and passes axe', async ({ page, allowHttpError }) => {
     allowHttpError(/\/not-found$/, 404);
     const response = await page.goto('/not-found');
