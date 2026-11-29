@@ -8,7 +8,8 @@
  * - the favicon check (source line 485) covers the app's pages: the source also fetched a recipe preview of UXor's test
  *   host, which the app does not have (not ported);
  * - the only additions: a test that would otherwise first fail on a missing page at the test's time limit first
- *   asserts that the page it opens answers 200, so it fails there at once.
+ *   asserts that the page it opens answers 200, so it fails there at once; and at 320 px, /not-found first asserts the
+ *   app's own heading, "Page not found", since Symfony's error page also answers 404 with a heading that fits.
  */
 import type { Page } from '@playwright/test';
 import { test, expect, expectA11y, collectAutocompleteAssetRequests, controllersConnected, turboVisitDone, markDocument, type CancelledRequest } from './fixtures';
@@ -178,6 +179,10 @@ test.describe('at 320px', () => {
         test(`${path} does not scroll sideways and shows no Markdown source`, async ({ page, allowHttpError }) => {
             allowHttpError(/\/not-found$/, 404); // the error page answers 404 on purpose
             await page.goto(path);
+            if (path === '/not-found') {
+                // Symfony's own 404 page has a heading that fits too: only the app's page names itself
+                await expect(page.getByRole('heading', { level: 1, name: 'Page not found' })).toBeVisible();
+            }
             const heading = page.getByRole('heading', { level: 1 }).first();
             await expect(heading).toBeVisible();
             const widths = await page.evaluate(() => ({ scroll: document.documentElement.scrollWidth, client: document.documentElement.clientWidth }));
