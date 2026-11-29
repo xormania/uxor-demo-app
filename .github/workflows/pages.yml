@@ -44,7 +44,7 @@ jobs:
                           php bin/console tailwind:build --minify
                           php bin/console asset-map:compile
                           php bin/console app:export-static /tour/site --base-path="$BASE_PATH"
-                          php bin/check-export /tour/site --base-path="$BASE_PATH"
+                          php bin/check-export --base-path="$BASE_PATH" /tour/site
                       '
 
             - name: Upload the static tour
