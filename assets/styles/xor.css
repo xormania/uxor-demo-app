@@ -1,0 +1,8 @@
+/* The app's brand: its logo and the glow around it. */
+.xor-logo {
+    background: #000 url("../images/xor/logo.jpg") center / cover no-repeat;
+}
+
+.xor-glow {
+    box-shadow: 0 0 12px rgb(45 230 200 / 0.55);
+}

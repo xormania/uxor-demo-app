@@ -5,3 +5,6 @@
 
 /* UXor's color roles, light and dark, from the `theme` recipe */
 @import './uxor.css';
+
+/* The app's own styles */
+@import './xor.css';

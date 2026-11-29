@@ -5,7 +5,11 @@ security:
 
     # https://symfony.com/doc/current/security.html#loading-the-user-the-user-provider
     providers:
-        users_in_memory: { memory: null }
+        users_in_memory:
+            memory:
+                users:
+                    # "demo", hashed so the configuration never teaches a plaintext password hasher
+                    demo@example.com: { password: '$2y$12$.PBAiXfS02yMn.L3WtbwkeXl6JSTvRcHODjvfRkIcY5/6G0cGJRd.', roles: ['ROLE_USER'] }
 
     firewalls:
         dev:
@@ -15,6 +19,17 @@ security:
         main:
             lazy: true
             provider: users_in_memory
+            form_login:
+                login_path: app_demo_login
+                check_path: app_demo_login
+                enable_csrf: true
+                default_target_path: app_demo
+            logout:
+                path: app_demo_logout
+                target: app_demo_login
+                # a cross-site request (or a typed URL) cannot sign the user out: the stateless `logout` token
+                # (csrf.yaml) checks Sec-Fetch-Site / Origin
+                enable_csrf: true
 
             # Activate different ways to authenticate:
             # https://symfony.com/doc/current/security.html#the-firewall
