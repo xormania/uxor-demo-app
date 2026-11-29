@@ -68,13 +68,16 @@ jobs:
                   if-no-files-found: error
 
     # Each step's limit is above the sum of the bounds inside it, so that whatever stalls is stopped and named by the
-    # check, or by Actions naming the step; the job's limit is above its steps' limits together (15 + 20 + 25 = 60).
+    # check, or by Actions naming the step; the job's limit is above its steps' limits together (5 + 15 + 20 + 25 =
+    # 65).
     boot-check:
         name: Production boot check
         runs-on: ubuntu-24.04
         timeout-minutes: 70
         steps:
+            # Its bound is this step's own limit, as for the build below
             - name: Check out the app
+              timeout-minutes: 5
               uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
               with:
                   persist-credentials: false
@@ -86,7 +89,7 @@ jobs:
 
             # The check's own logic on fixtures, offline: a checker that cannot see a fault must not pass the app. Its
             # bounds together: 11 runs of itself at 60 s, 2 probes at 15 s, the fake app's start at about 30 s and its
-            # 59 requests at 5 s, about 1,015 s (17 minutes).
+            # 59 requests at 5 s each without data, about 1,015 s (17 minutes).
             - name: Test the production boot check
               timeout-minutes: 20
               run: docker compose run --rm --no-deps --entrypoint php php bin/check-no-dev --self-test
@@ -95,7 +98,8 @@ jobs:
             # lists requested, with each stylesheet and import-map script its pages name. A failure names the route or
             # the address. Its bounds together: 3 git steps at 60 s, composer install 300 s, tailwind:build 120 s,
             # asset-map:compile 60 s, the route list 30 s, the server's start about 30 s and 5 s for each request (44
-            # today), 940 s; this step's 25 minutes (1,500 s) cover up to 156 requests.
+            # today) without data, 940 s; this step's 25 minutes (1,500 s) cover up to 156 requests, and stop one that
+            # trickles.
             - name: Check the production boot
               timeout-minutes: 25
               run: docker compose run --rm --no-deps --entrypoint php php bin/check-no-dev
