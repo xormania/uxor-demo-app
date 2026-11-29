@@ -12,10 +12,14 @@ declare(strict_types=1);
  *   path to a file the export holds (a directory address to its index.html). An address on another site is left
  *   alone; one on this site outside the base path fails, as it would on GitHub Pages.
  *
- *     php bin/check-export <dir> --base-path=/uxor-demo-app
+ *     php bin/check-export --base-path=/uxor-demo-app <dir>
  *     php bin/check-export --self-test
  *
- * Exit: 0 passed; 1 failed; 2 bad usage (no directory, or a base path that is not a URL path).
+ * The base path is required and may come before or after the directory, as --base-path=<path> or --base-path <path>;
+ * --base-path=/ names a site served at the root.
+ *
+ * Exit: 0 passed; 1 failed; 2 bad usage (an argument it does not know, no directory or more than one, or a base path
+ * that is not a URL path).
  */
 
 /** Each page of the static tour as the export saves it, at the app's paths (the source's /demo pages, at the root). */
@@ -142,6 +146,24 @@ function report(array $problems): int
     return [] === $problems ? 0 : 1;
 }
 
+/** This script again with $arguments, under a bound: its exit status, or -1 when it did not end within $limit seconds. */
+function runSelf(array $arguments, int $limit): int
+{
+    $process = proc_open([PHP_BINARY, __FILE__, ...$arguments], [0 => ['file', '/dev/null', 'r'], 1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']], $pipes);
+    for ($deadline = microtime(true) + $limit; microtime(true) < $deadline; usleep(20_000)) {
+        $state = proc_get_status($process);
+        if (!$state['running']) {
+            proc_close($process);
+
+            return (int) $state['exitcode'];
+        }
+    }
+    proc_terminate($process, 9);
+    proc_close($process);
+
+    return -1;
+}
+
 /** The checks on fixture exports, offline. */
 function selfTest(): int
 {
@@ -186,6 +208,16 @@ function selfTest(): int
     try {
         $good = $build('good');
         $expect('a complete export', [...fileProblems($good), ...linkProblems($good, $base)], []);
+        // the script as it is called, with its options before or after the directory, and an argument it does not know
+        $same('the base path after the directory', runSelf([$good, '--base-path='.$base], 30), 0);
+        $same('the base path before the directory', runSelf(['--base-path='.$base, $good], 30), 0);
+        $same('the base path as two arguments', runSelf(['--base-path', $base, $good], 30), 0);
+        $same('an unknown argument, refused', runSelf([$good, '--base-pth='.$base], 30), 2);
+        $same('a second directory, refused', runSelf([$good, $good, '--base-path='.$base], 30), 2);
+        $same('--self-test with a directory, refused', runSelf([$good, '--self-test'], 30), 2);
+        $same('no base path, refused', runSelf([$good], 30), 2);
+        $same('an empty base path, refused', runSelf(['--base-path=', $good], 30), 2);
+        $same('--base-path without its value, refused', runSelf([$good, '--base-path'], 30), 2);
         $expect('no index page', fileProblems($build('no-index', ['index.html'])), ['missing index.html']);
         $expect('no not-found page', fileProblems($build('no-not-found', ['not-found/index.html'])), ['missing not-found/index.html']);
         $expect('no assets manifest', fileProblems($build('no-manifest', ['assets/manifest.json'])), ['missing assets/manifest.json']);
@@ -217,14 +249,62 @@ function selfTest(): int
     return [] === $failures ? 0 : 1;
 }
 
-$options = getopt('', ['base-path:', 'self-test'], $rest);
-if (isset($options['self-test'])) {
+/**
+ * The arguments, read by hand: getopt() stops at the first argument that is not an option, so an option after the
+ * directory would be dropped without a word.
+ *
+ * @return array{?string, ?string, bool, ?string} [directory, base path (null when not given), self-test, what is wrong]
+ */
+function arguments(array $given): array
+{
+    [$dirs, $base, $selfTest] = [[], null, false];
+    for ($i = 0; $i < count($given); ++$i) {
+        $argument = $given[$i];
+        if ('--self-test' === $argument) {
+            $selfTest = true;
+        } elseif ('--base-path' === $argument) {
+            if (!isset($given[$i + 1]) || '' === $given[$i + 1]) {
+                return [null, '', false, '--base-path needs a value, such as /uxor-demo-app, or / for a site at the root'];
+            }
+            $base = $given[++$i];
+        } elseif (str_starts_with($argument, '--base-path=')) {
+            $base = substr($argument, strlen('--base-path='));
+            if ('' === $base) {
+                return [null, '', false, '--base-path needs a value, such as /uxor-demo-app, or / for a site at the root'];
+            }
+        } elseif (str_starts_with($argument, '-')) {
+            return [null, '', false, 'unknown argument '.$argument];
+        } else {
+            $dirs[] = $argument;
+        }
+    }
+    if (count($dirs) > 1) {
+        return [null, '', false, 'one exported directory, not '.count($dirs)];
+    }
+
+    if (!$selfTest && null === $base) {
+        return [null, '', false, '--base-path is required: the path the site is served under, such as /uxor-demo-app, or / for a site at the root'];
+    }
+
+    return [$dirs[0] ?? null, null === $base ? null : rtrim($base, '/'), $selfTest, null];
+}
+
+[$dir, $base, $selfTest, $wrong] = arguments(array_slice($argv, 1));
+if ($selfTest && null === $wrong && null === $dir && null === $base) {
     exit(selfTest());
 }
-$dir = $argv[$rest] ?? null;
-$base = rtrim((string) ($options['base-path'] ?? ''), '/');
-if (!is_string($dir) || !is_dir($dir) || ('' !== $base && !preg_match('#^(/[A-Za-z0-9._-]+)+$#', $base))) {
-    fwrite(STDERR, "Usage: php bin/check-export <exported directory> --base-path=/uxor-demo-app\n");
+if ($selfTest && null === $wrong) {
+    $wrong = '--self-test takes no directory and no base path';
+}
+$base = (string) $base;
+if (null === $wrong && (null === $dir || !is_dir($dir))) {
+    $wrong = null === $dir ? 'no exported directory' : 'no directory '.$dir;
+}
+if (null === $wrong && '' !== $base && !preg_match('#^(/[A-Za-z0-9._-]+)+$#', $base)) {
+    $wrong = 'the base path '.$base.' is not a URL path such as /uxor-demo-app';
+}
+if (null !== $wrong) {
+    fwrite(STDERR, 'check-export: '.$wrong."\nUsage: php bin/check-export --base-path=/uxor-demo-app <exported directory>\n");
     exit(2);
 }
 $dir = rtrim((string) realpath($dir), '/');

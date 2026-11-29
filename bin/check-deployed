@@ -11,7 +11,8 @@ declare(strict_types=1);
  *     php bin/check-deployed https://xormania.github.io/uxor-demo-app/
  *     php bin/check-deployed --self-test        # against three fake sites served on this machine's loopback
  *
- * Exit: 0 both pages answer with the notice; 1 a page does not (no answer counts as a failure); 2 bad usage.
+ * Exit: 0 both pages answer with the notice; 1 a page does not (no answer counts as a failure); 2 bad usage (an
+ * argument it does not know, or not exactly one site address).
  */
 
 const NOTICE = 'A static copy of the demo application';
@@ -53,6 +54,24 @@ function report(array $problems): int
     echo [] === $problems ? "deployed site check: passed\n" : \sprintf("deployed site check: failed (%d problems)\n", count($problems));
 
     return [] === $problems ? 0 : 1;
+}
+
+/** This script again with $arguments, under a bound: its exit status, or -1 when it did not end within $limit seconds. */
+function runSelf(array $arguments, int $limit): int
+{
+    $process = proc_open([PHP_BINARY, __FILE__, ...$arguments], [0 => ['file', '/dev/null', 'r'], 1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']], $pipes);
+    for ($deadline = microtime(true) + $limit; microtime(true) < $deadline; usleep(20_000)) {
+        $state = proc_get_status($process);
+        if (!$state['running']) {
+            proc_close($process);
+
+            return (int) $state['exitcode'];
+        }
+    }
+    proc_terminate($process, 9);
+    proc_close($process);
+
+    return -1;
 }
 
 /** Three fake sites on loopback, each a directory served by PHP's built-in server: good, no index, no notice. */
@@ -104,6 +123,19 @@ function selfTest(): int
         if (0 !== $status) {
             $failures[] = 'a site that does not answer: expected status 0, got '.$status;
         }
+        // the script as it is called: one address, and no argument it does not know, before or after it
+        foreach ([
+            'an address that does not answer, checked' => [['http://127.0.0.1:9/'], 1],
+            'an unknown argument before the address, refused' => [['--bogus', 'http://127.0.0.1:9/'], 2],
+            'an unknown argument after the address, refused' => [['http://127.0.0.1:9/', '--bogus'], 2],
+            'two addresses, refused' => [['http://127.0.0.1:9/', 'http://127.0.0.1:9/'], 2],
+            '--self-test after an address, refused' => [['http://127.0.0.1:9/', '--self-test'], 2],
+        ] as $case => [$arguments, $exit]) {
+            ++$cases;
+            if ($exit !== $status = runSelf($arguments, 60)) {
+                $failures[] = \sprintf("%s\n    expected exit %d\n    actual   %d", $case, $exit, $status);
+            }
+        }
     } finally {
         foreach ($servers as [$server]) {
             proc_terminate($server);
@@ -124,13 +156,33 @@ function selfTest(): int
     return [] === $failures ? 0 : 1;
 }
 
-$options = getopt('', ['self-test'], $rest);
-if (isset($options['self-test'])) {
+// The arguments, read by hand: getopt() stops at the first argument that is not an option, so an option after the
+// address would be dropped without a word.
+[$sites, $selfTest, $wrong] = [[], false, null];
+foreach (array_slice($argv, 1) as $argument) {
+    if ('--self-test' === $argument) {
+        $selfTest = true;
+    } elseif (str_starts_with($argument, '-')) {
+        $wrong ??= 'unknown argument '.$argument;
+    } else {
+        $sites[] = $argument;
+    }
+}
+if (null === $wrong && $selfTest && [] === $sites) {
     exit(selfTest());
 }
-$site = $argv[$rest] ?? null;
-if (!is_string($site) || !preg_match('#^https?://[^/\s]+(/[^\s]*)?$#', $site)) {
-    fwrite(STDERR, "Usage: php bin/check-deployed <site address, e.g. https://xormania.github.io/uxor-demo-app/>\n");
+if (null === $wrong && $selfTest) {
+    $wrong = '--self-test takes no address';
+}
+if (null === $wrong && 1 !== count($sites)) {
+    $wrong = \sprintf('one site address, not %d', count($sites));
+}
+$site = $sites[0] ?? '';
+if (null === $wrong && !preg_match('#^https?://[^/\s]+(/[^\s]*)?$#', $site)) {
+    $wrong = 'not a site address: '.$site;
+}
+if (null !== $wrong) {
+    fwrite(STDERR, 'check-deployed: '.$wrong."\nUsage: php bin/check-deployed <site address, e.g. https://xormania.github.io/uxor-demo-app/>\n");
     exit(2);
 }
 exit(report(siteProblems(rtrim($site, '/').'/')));
