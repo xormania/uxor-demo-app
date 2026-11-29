@@ -1,6 +1,5 @@
-# The app's CI (work order A-TST5, amendment B4). For now it runs the install check (bin/check-install) in the app's
-# own runtime image, since every file an install generates is generated there. PHPUnit and the browser tests join it
-# with A6.
+# The app's CI. For now it runs the install check (bin/check-install) in the app's own runtime image, since every
+# file an install generates is generated there. PHPUnit and the browser tests join it later.
 name: CI
 
 on:

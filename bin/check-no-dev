@@ -4,7 +4,7 @@
 declare(strict_types=1);
 
 /*
- * The production boot check (work order A-INS7): every package a page needs at run time is in `require`, so the app
+ * The production boot check: every package a page needs at run time is in `require`, so the app
  * boots and renders without its development packages. In a temporary clone of HEAD it:
  *
  * - installs with `composer install --no-dev`, in production, with the production guard's opt-in and a fresh secret;

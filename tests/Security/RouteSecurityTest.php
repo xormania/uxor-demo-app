@@ -2,7 +2,7 @@
 
 // Ported from xormania/uxor 0.3.5 (fee660e9f9ef67b88a30fb850c8f6fd344d9b6b0), demo/tests/Security/RouteSecurityTest.php.
 // Changes: the closing checks name only the category the app's routes have (public-reference); the source's lab,
-// preview and development routes, which held the other three, are not the app's (A-TST6).
+// preview and development routes, which held the other three, are not the app's: it tests only its own pages.
 
 namespace App\Tests\Security;
 

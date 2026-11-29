@@ -1,7 +1,7 @@
 <?php
 
 // Ported from xormania/uxor 0.3.5 (fee660e9f9ef67b88a30fb850c8f6fd344d9b6b0), demo/tests/Functional/DashboardRevenueTest.php.
-// Changes: the paths (DA2: /demo is /).
+// Changes: the paths (the source's /demo is / here).
 
 namespace App\Tests\Functional;
 

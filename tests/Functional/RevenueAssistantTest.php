@@ -1,7 +1,7 @@
 <?php
 
 // Ported from xormania/uxor 0.3.5 (fee660e9f9ef67b88a30fb850c8f6fd344d9b6b0), demo/tests/Functional/RevenueAssistantTest.php.
-// Changes: the paths (DA2: /demo/revenue-assistant is /revenue-assistant, /demo is /).
+// Changes: the paths (the source's /demo/revenue-assistant is /revenue-assistant here, and /demo is /).
 
 namespace App\Tests\Functional;
 

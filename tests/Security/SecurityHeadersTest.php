@@ -2,7 +2,7 @@
 
 // Ported from xormania/uxor 0.3.5 (fee660e9f9ef67b88a30fb850c8f6fd344d9b6b0), demo/tests/Security/SecurityHeadersTest.php.
 // Changes: the pages: the app's three of the source's 36 (/demo, /demo/login and /demo/settings/notifications, at
-// the paths of DA2); the lab, forms and preview pages are not the app's (A-TST6).
+// the root here); the lab, forms and preview pages are not the app's, which tests only its own pages.
 
 namespace App\Tests\Security;
 

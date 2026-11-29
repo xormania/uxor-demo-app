@@ -2,8 +2,8 @@
 
 // Ported from xormania/uxor 0.3.5 (fee660e9f9ef67b88a30fb850c8f6fd344d9b6b0), demo/tests/Security/ProductionConfigurationTest.php.
 // Changes: the two committed secrets are the app's own, read from its .env.dev and .env.test; the two cases of
-// the source's production image are not ported, since the app has no production image (DA5; A-INS7 is T2's
-// boot check after composer install --no-dev).
+// the source's production image are not ported, since the app has no production image: it runs nowhere as a hosted
+// instance, and bin/check-no-dev boots it after composer install --no-dev.
 
 namespace App\Tests\Security;
 

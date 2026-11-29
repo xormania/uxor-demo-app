@@ -1,8 +1,8 @@
 <?php
 
 // Ported from xormania/uxor 0.3.5 (fee660e9f9ef67b88a30fb850c8f6fd344d9b6b0), demo/tests/Functional/DemoAppTitleTest.php.
-// Changes: the paths (DA2); one leading assertion that the demo app controller exists, so its absence fails an assertion
-// rather than erroring.
+// Changes: the paths (the source's /demo pages are at the root here); one leading assertion that the demo app
+// controller exists, so its absence fails an assertion rather than erroring.
 
 namespace App\Tests\Functional;
 
