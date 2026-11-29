@@ -9,7 +9,9 @@ use PHPUnit\Framework\TestCase;
 use Symfony\Component\AssetMapper\ImportMap\ImportMapGenerator;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Input\ArrayInput;
+use Symfony\Component\Console\Output\BufferedOutput;
 use Symfony\Component\Console\Output\NullOutput;
+use Symfony\Component\Console\Output\OutputInterface;
 use Symfony\Component\Console\Style\SymfonyStyle;
 use Symfony\Component\Filesystem\Filesystem;
 use Symfony\Component\HttpFoundation\Request;
@@ -27,6 +29,9 @@ use Symfony\Contracts\Service\ResetInterface;
  * reader the app has none of (it holds no path into a UXor checkout). So no page of the app is needed here: the pages
  * are built and tested elsewhere, and their notice and its placement are DemoExportTest's. Each test asserts first that
  * the command exists, so its absence fails an assertion.
+ *
+ * A compiled assets' manifest or an import map entrypoint that is not what AssetMapper writes fails the export before
+ * it writes anything, naming what it found; an output directory that cannot be listed fails it, naming the directory.
  */
 final class ExportStaticCommandTest extends TestCase
 {
@@ -65,8 +70,12 @@ final class ExportStaticCommandTest extends TestCase
         $this->files->remove($this->root);
     }
 
-    /** @param array<string, int> $statuses a status for a path; otherwise 200, and 404 for the not-found page */
-    private function export(array $statuses = []): int
+    /**
+     * @param array<string, int> $statuses a status for a path; otherwise 200, and 404 for the not-found page
+     * @param list<mixed> $entrypoints the import map's entrypoint names
+     * @param string|null $dir the output directory; otherwise <root>/output
+     */
+    private function export(array $statuses = [], array $entrypoints = ['app'], ?OutputInterface $output = null, ?string $dir = null): int
     {
         self::assertTrue(class_exists(ExportStaticCommand::class), 'the static export command exists');
 
@@ -78,7 +87,7 @@ final class ExportStaticCommandTest extends TestCase
             return new Response('<html><body><main id="main">'.$path.'</main></body></html>', $statuses[$path] ?? ('/not-found' === $path ? 404 : 200));
         });
         $imports = self::createStub(ImportMapGenerator::class);
-        $imports->method('getEntrypointNames')->willReturn(['app']);
+        $imports->method('getEntrypointNames')->willReturn($entrypoints);
         $export = new ExportStaticCommand(
             importMap: $imports,
             httpKernel: $kernel,
@@ -86,7 +95,7 @@ final class ExportStaticCommandTest extends TestCase
             projectDir: $this->root.'/app',
         );
 
-        return $export(new SymfonyStyle(new ArrayInput([]), new NullOutput()), $this->root.'/output', self::BASE);
+        return $export(new SymfonyStyle(new ArrayInput([]), $output ?? new NullOutput()), $dir ?? $this->root.'/output', self::BASE);
     }
 
     public function testTheExportWritesTheNinePagesAsStaticExportsUnderTheBasePath(): void
@@ -133,6 +142,62 @@ final class ExportStaticCommandTest extends TestCase
             throw $failure; // PHPUnit's own failures are runtime exceptions too: they are not the export's
         } catch (\RuntimeException $exception) {
             self::assertSame(\sprintf('%s answered %d.', $path, $status), $exception->getMessage());
+        }
+    }
+
+    /**
+     * How an export that should fail ended: "returned <status>" or "threw <class>", the words of $words that what it said
+     * lacks (its output, with the lines a console wraps joined, or the exception's message), and the files it wrote to
+     * <root>/output.
+     *
+     * @param list<string> $words
+     * @param list<mixed> $entrypoints
+     * @return array{string, list<string>, list<string>}
+     */
+    private function failure(array $words, array $entrypoints = ['app'], ?string $dir = null): array
+    {
+        $output = new BufferedOutput();
+        try {
+            $status = $this->export([], $entrypoints, $output, $dir);
+            [$ended, $said] = ['returned '.$status, (string) preg_replace('/\s+/', ' ', $output->fetch())];
+        } catch (AssertionFailedError $failure) {
+            throw $failure;
+        } catch (\Throwable $thrown) {
+            [$ended, $said] = ['threw '.$thrown::class, $thrown->getMessage()];
+        }
+        $output = $this->root.'/output';
+        $written = [];
+        if (is_dir($output)) {
+            foreach (new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($output, \FilesystemIterator::SKIP_DOTS)) as $file) {
+                $written[] = substr((string) $file, \strlen($output) + 1);
+            }
+        }
+        sort($written);
+
+        return [$ended, array_values(array_filter($words, static fn (string $word): bool => !str_contains($said, $word))), $written];
+    }
+
+    public function testAManifestThatIsNotAMapFailsTheExportBeforeAnythingIsWritten(): void
+    {
+        $this->files->dumpFile($this->root.'/app/public/assets/manifest.json', '"x"');
+
+        self::assertSame(['threw UnexpectedValueException', [], []], $this->failure(['manifest', 'string']));
+    }
+
+    public function testAnEntrypointNameThatIsNotAStringFailsTheExportBeforeAnythingIsWritten(): void
+    {
+        // a float, so that its type's name cannot be read in the word "entrypoint" (as "int" can)
+        self::assertSame(['threw UnexpectedValueException', [], []], $this->failure(['entrypoint', 'float'], [1.5]));
+    }
+
+    public function testAnOutputDirectoryThatCannotBeListedFailsTheExportNamingIt(): void
+    {
+        // registered for this case alone, and removed whatever it ends with
+        stream_wrapper_register('unlistable', UnlistableDirectory::class);
+        try {
+            self::assertSame(['returned '.Command::INVALID, [], []], $this->failure(['unlistable:///output', 'cannot be listed'], dir: 'unlistable:///output'));
+        } finally {
+            stream_wrapper_unregister('unlistable');
         }
     }
 
