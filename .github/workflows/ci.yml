@@ -1,5 +1,7 @@
-# The app's CI. For now it runs the install check (bin/check-install) in the app's own runtime image, since every
-# file an install generates is generated there. PHPUnit and the browser tests join it later.
+# The app's CI, on every push: the install check (bin/check-install), PHPUnit and the browser tests in Chromium. The
+# install check and PHPUnit run in the app's own runtime image, since every file an install generates is generated
+# there. The browser tests run the app the way its README does and drive it from the pinned browser image. A failed
+# test is never retried.
 name: CI
 
 on:
@@ -63,3 +65,103 @@ jobs:
                   name: install-check
                   path: ${{ runner.temp }}/install-check.json
                   if-no-files-found: ignore
+
+    phpunit:
+        name: PHPUnit
+        runs-on: ubuntu-24.04
+        timeout-minutes: 20
+        steps:
+            - name: Check out the app
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+
+            - name: Build the runtime image
+              timeout-minutes: 10
+              run: docker compose build php
+
+            # The functional tests render pages, which need the built stylesheet. The runtime's start installs the PHP
+            # dependencies from the lock and builds it, into var/, which each container keeps to itself, so the tests
+            # run in the started container.
+            - name: Start the app
+              timeout-minutes: 12
+              run: |
+                  docker compose up --wait --wait-timeout 600 || {
+                      echo "The app did not become healthy within 600 s. Its last log lines:"
+                      docker compose logs --tail 80 php
+                      exit 1
+                  }
+
+            - name: Run PHPUnit
+              timeout-minutes: 10
+              run: docker compose exec -T php bin/phpunit
+
+            - name: Stop the app
+              if: ${{ always() }}
+              timeout-minutes: 5
+              run: docker compose down
+
+    browser-tests:
+        name: Browser tests (Chromium)
+        runs-on: ubuntu-24.04
+        timeout-minutes: 45
+        env:
+            # The README's plain HTTP route, for a browser in a container that reaches this machine through its loopback
+            SERVER_NAME: ':80'
+            HTTP_PORT: '8080'
+            HTTPS_PORT: '8443'
+            HTTP3_PORT: '8443'
+            DEFAULT_URI: http://localhost:8080
+            APP_URL: http://localhost:8080
+        steps:
+            - name: Check out the app
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+
+            - name: Set up Node
+              uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+              with:
+                  node-version: 22
+
+            - name: Install the test runner from its lock
+              timeout-minutes: 5
+              run: npm ci --no-audit --no-fund
+
+            - name: Build the runtime image
+              timeout-minutes: 10
+              run: docker compose build php
+
+            # The runtime's start installs the PHP dependencies from the lock and builds the stylesheet, fetching the
+            # pinned Tailwind binary on a fresh volume
+            - name: Start the app
+              timeout-minutes: 12
+              run: |
+                  docker compose up --wait --wait-timeout 600 || {
+                      echo "The app did not become healthy within 600 s. Its last log lines:"
+                      docker compose logs --tail 80 php
+                      exit 1
+                  }
+
+            # bin/browser-tests starts the pinned browser image by digest, bounds each of its waits, and removes the
+            # browser's container afterwards. The suite retries in CI unless told not to.
+            - name: Run the browser tests
+              timeout-minutes: 30
+              env:
+                  BROWSER_TESTS_TIMEOUT: '1500'
+              run: bin/browser-tests --retries=0
+
+            - name: Keep the browser tests' report
+              if: ${{ !cancelled() }}
+              uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+              with:
+                  name: browser-tests
+                  path: |
+                      playwright-report/
+                      test-results/
+                  if-no-files-found: ignore
+
+            - name: Stop the app
+              if: ${{ always() }}
+              timeout-minutes: 5
+              run: docker compose down
