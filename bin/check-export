@@ -18,8 +18,8 @@ declare(strict_types=1);
  * The base path is required and may come before or after the directory, as --base-path=<path> or --base-path <path>;
  * --base-path=/ names a site served at the root.
  *
- * Exit: 0 passed; 1 failed; 2 bad usage (an argument it does not know, no directory or more than one, or a base path
- * that is not a URL path).
+ * Exit: 0 passed; 1 failed; 2 bad usage (an argument it does not know, an option given twice, no directory or more
+ * than one, or a base path that is not a URL path).
  */
 
 /** Each page of the static tour as the export saves it, at the app's paths (the source's /demo pages, at the root). */
@@ -146,22 +146,34 @@ function report(array $problems): int
     return [] === $problems ? 0 : 1;
 }
 
-/** This script again with $arguments, under a bound: its exit status, or -1 when it did not end within $limit seconds. */
-function runSelf(array $arguments, int $limit): int
+/**
+ * This script again with $arguments, under a bound and with CHECK_SELF_TEST_NESTED set, so that a self-test it starts
+ * skips the cases that start it again: its exit status (-1 when it did not end within $limit seconds) and the first
+ * line of its standard error, which gives the reason for a refusal.
+ *
+ * @return array{int, string}
+ */
+function runSelf(array $arguments, int $limit): array
 {
-    $process = proc_open([PHP_BINARY, __FILE__, ...$arguments], [0 => ['file', '/dev/null', 'r'], 1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']], $pipes);
+    $errors = tmpfile();
+    $process = proc_open([PHP_BINARY, __FILE__, ...$arguments], [0 => ['file', '/dev/null', 'r'], 1 => ['file', '/dev/null', 'w'], 2 => $errors], $pipes, null, ['CHECK_SELF_TEST_NESTED' => '1'] + getenv());
+    $status = -1;
     for ($deadline = microtime(true) + $limit; microtime(true) < $deadline; usleep(20_000)) {
         $state = proc_get_status($process);
         if (!$state['running']) {
-            proc_close($process);
-
-            return (int) $state['exitcode'];
+            $status = (int) $state['exitcode'];
+            break;
         }
     }
-    proc_terminate($process, 9);
+    if (-1 === $status) {
+        proc_terminate($process, 9);
+    }
     proc_close($process);
+    rewind($errors);
+    $first = strtok((string) stream_get_contents($errors), "\n");
+    fclose($errors);
 
-    return -1;
+    return [$status, false === $first ? '' : $first];
 }
 
 /** The checks on fixture exports, offline. */
@@ -208,16 +220,30 @@ function selfTest(): int
     try {
         $good = $build('good');
         $expect('a complete export', [...fileProblems($good), ...linkProblems($good, $base)], []);
-        // the script as it is called, with its options before or after the directory, and an argument it does not know
-        $same('the base path after the directory', runSelf([$good, '--base-path='.$base], 30), 0);
-        $same('the base path before the directory', runSelf(['--base-path='.$base, $good], 30), 0);
-        $same('the base path as two arguments', runSelf(['--base-path', $base, $good], 30), 0);
-        $same('an unknown argument, refused', runSelf([$good, '--base-pth='.$base], 30), 2);
-        $same('a second directory, refused', runSelf([$good, $good, '--base-path='.$base], 30), 2);
-        $same('--self-test with a directory, refused', runSelf([$good, '--self-test'], 30), 2);
-        $same('no base path, refused', runSelf([$good], 30), 2);
-        $same('an empty base path, refused', runSelf(['--base-path=', $good], 30), 2);
-        $same('--base-path without its value, refused', runSelf([$good, '--base-path'], 30), 2);
+        // the script as it is called. Each case names the reason it expects, so that one refusal cannot stand in for another:
+        // every refusal exits 2. A self-test the script starts skips these cases, so that none starts it again.
+        if (false === getenv('CHECK_SELF_TEST_NESTED')) {
+            $why = static fn (string $reason): array => [2, 'check-export: '.$reason];
+            $value = '--base-path needs a value, such as /uxor-demo-app, or / for a site at the root';
+            foreach ([
+                'the base path after the directory' => [[$good, '--base-path='.$base], [0, '']],
+                'the base path before the directory' => [['--base-path='.$base, $good], [0, '']],
+                'the base path as two arguments' => [['--base-path', $base, $good], [0, '']],
+                'an unknown argument, refused' => [[$good, '--base-pth='.$base], $why('unknown argument --base-pth='.$base)],
+                'a second directory, refused' => [[$good, $good, '--base-path='.$base], $why('one exported directory, not 2')],
+                'no directory, refused' => [['--base-path='.$base], $why('no exported directory')],
+                'a directory that does not exist, refused' => [['--base-path='.$base, $tmp.'/none'], $why('no directory '.$tmp.'/none')],
+                'no base path, refused' => [[$good], $why('--base-path is required: the path the site is served under, such as /uxor-demo-app, or / for a site at the root')],
+                'an empty base path, refused' => [['--base-path=', $good], $why($value)],
+                '--base-path without its value, refused' => [[$good, '--base-path'], $why($value)],
+                '--base-path given twice, refused' => [['--base-path=/other', '--base-path='.$base, $good], $why('--base-path is given twice')],
+                'a base path that is not a URL path, refused' => [['--base-path=uxor-demo-app', $good], $why('the base path uxor-demo-app is not a URL path such as /uxor-demo-app')],
+                '--self-test with a directory, refused' => [[$good, '--self-test'], $why('--self-test takes no directory and no base path')],
+                '--self-test given twice, refused' => [['--self-test', '--self-test'], $why('--self-test is given twice')],
+            ] as $case => [$arguments, $expected]) {
+                $same($case, runSelf($arguments, 30), $expected);
+            }
+        }
         $expect('no index page', fileProblems($build('no-index', ['index.html'])), ['missing index.html']);
         $expect('no not-found page', fileProblems($build('no-not-found', ['not-found/index.html'])), ['missing not-found/index.html']);
         $expect('no assets manifest', fileProblems($build('no-manifest', ['assets/manifest.json'])), ['missing assets/manifest.json']);
@@ -261,7 +287,12 @@ function arguments(array $given): array
     for ($i = 0; $i < count($given); ++$i) {
         $argument = $given[$i];
         if ('--self-test' === $argument) {
+            if ($selfTest) {
+                return [null, '', false, '--self-test is given twice'];
+            }
             $selfTest = true;
+        } elseif (null !== $base && ('--base-path' === $argument || str_starts_with($argument, '--base-path='))) {
+            return [null, '', false, '--base-path is given twice'];
         } elseif ('--base-path' === $argument) {
             if (!isset($given[$i + 1]) || '' === $given[$i + 1]) {
                 return [null, '', false, '--base-path needs a value, such as /uxor-demo-app, or / for a site at the root'];

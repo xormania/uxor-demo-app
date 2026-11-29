@@ -12,7 +12,7 @@ declare(strict_types=1);
  *     php bin/check-deployed --self-test        # against three fake sites served on this machine's loopback
  *
  * Exit: 0 both pages answer with the notice; 1 a page does not (no answer counts as a failure); 2 bad usage (an
- * argument it does not know, or not exactly one site address).
+ * argument it does not know, --self-test given twice or with an address, or not exactly one site address).
  */
 
 const NOTICE = 'A static copy of the demo application';
@@ -56,22 +56,34 @@ function report(array $problems): int
     return [] === $problems ? 0 : 1;
 }
 
-/** This script again with $arguments, under a bound: its exit status, or -1 when it did not end within $limit seconds. */
-function runSelf(array $arguments, int $limit): int
+/**
+ * This script again with $arguments, under a bound and with CHECK_SELF_TEST_NESTED set, so that a self-test it starts
+ * skips the cases that start it again: its exit status (-1 when it did not end within $limit seconds) and the first
+ * line of its standard error, which gives the reason for a refusal.
+ *
+ * @return array{int, string}
+ */
+function runSelf(array $arguments, int $limit): array
 {
-    $process = proc_open([PHP_BINARY, __FILE__, ...$arguments], [0 => ['file', '/dev/null', 'r'], 1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']], $pipes);
+    $errors = tmpfile();
+    $process = proc_open([PHP_BINARY, __FILE__, ...$arguments], [0 => ['file', '/dev/null', 'r'], 1 => ['file', '/dev/null', 'w'], 2 => $errors], $pipes, null, ['CHECK_SELF_TEST_NESTED' => '1'] + getenv());
+    $status = -1;
     for ($deadline = microtime(true) + $limit; microtime(true) < $deadline; usleep(20_000)) {
         $state = proc_get_status($process);
         if (!$state['running']) {
-            proc_close($process);
-
-            return (int) $state['exitcode'];
+            $status = (int) $state['exitcode'];
+            break;
         }
     }
-    proc_terminate($process, 9);
+    if (-1 === $status) {
+        proc_terminate($process, 9);
+    }
     proc_close($process);
+    rewind($errors);
+    $first = strtok((string) stream_get_contents($errors), "\n");
+    fclose($errors);
 
-    return -1;
+    return [$status, false === $first ? '' : $first];
 }
 
 /** Three fake sites on loopback, each a directory served by PHP's built-in server: good, no index, no notice. */
@@ -123,17 +135,24 @@ function selfTest(): int
         if (0 !== $status) {
             $failures[] = 'a site that does not answer: expected status 0, got '.$status;
         }
-        // the script as it is called: one address, and no argument it does not know, before or after it
-        foreach ([
-            'an address that does not answer, checked' => [['http://127.0.0.1:9/'], 1],
-            'an unknown argument before the address, refused' => [['--bogus', 'http://127.0.0.1:9/'], 2],
-            'an unknown argument after the address, refused' => [['http://127.0.0.1:9/', '--bogus'], 2],
-            'two addresses, refused' => [['http://127.0.0.1:9/', 'http://127.0.0.1:9/'], 2],
-            '--self-test after an address, refused' => [['http://127.0.0.1:9/', '--self-test'], 2],
-        ] as $case => [$arguments, $exit]) {
-            ++$cases;
-            if ($exit !== $status = runSelf($arguments, 60)) {
-                $failures[] = \sprintf("%s\n    expected exit %d\n    actual   %d", $case, $exit, $status);
+        // the script as it is called. Each case names the reason it expects, so that one refusal cannot stand in for another:
+        // every refusal exits 2. A self-test the script starts skips these cases, so that none starts it again.
+        if (false === getenv('CHECK_SELF_TEST_NESTED')) {
+            $why = static fn (string $reason): array => [2, 'check-deployed: '.$reason];
+            foreach ([
+                'an address that does not answer, checked' => [['http://127.0.0.1:9/'], [1, '']],
+                'an unknown argument before the address, refused' => [['--bogus', 'http://127.0.0.1:9/'], $why('unknown argument --bogus')],
+                'an unknown argument after the address, refused' => [['http://127.0.0.1:9/', '--bogus'], $why('unknown argument --bogus')],
+                'two addresses, refused' => [['http://127.0.0.1:9/', 'http://127.0.0.1:9/'], $why('one site address, not 2')],
+                'no address, refused' => [[], $why('one site address, not 0')],
+                'not a site address, refused' => [['ftp://127.0.0.1:9/'], $why('not a site address: ftp://127.0.0.1:9/')],
+                '--self-test after an address, refused' => [['http://127.0.0.1:9/', '--self-test'], $why('--self-test takes no address')],
+                '--self-test given twice, refused' => [['--self-test', '--self-test'], $why('--self-test is given twice')],
+            ] as $case => [$arguments, $expected]) {
+                ++$cases;
+                if ($expected !== $actual = runSelf($arguments, 60)) {
+                    $failures[] = \sprintf("%s\n    expected %s\n    actual   %s", $case, json_encode($expected), json_encode($actual));
+                }
             }
         }
     } finally {
@@ -161,6 +180,9 @@ function selfTest(): int
 [$sites, $selfTest, $wrong] = [[], false, null];
 foreach (array_slice($argv, 1) as $argument) {
     if ('--self-test' === $argument) {
+        if ($selfTest) {
+            $wrong ??= '--self-test is given twice';
+        }
         $selfTest = true;
     } elseif (str_starts_with($argument, '-')) {
         $wrong ??= 'unknown argument '.$argument;
