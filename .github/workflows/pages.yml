@@ -1,7 +1,8 @@
 # The static tour on GitHub Pages. The build job exports the nine pages and their
 # compiled assets in the app's own runtime image, under the repository's base path, and checks the export's files and
 # links before uploading it. The deploy job, the only one holding the Pages permissions, runs the pinned deploy action
-# and nothing else; a third job checks the deployed index and sign-in page for the static copy's notice.
+# and nothing else; a third job checks that each of the nine deployed pages answers with the static copy's notice, and
+# that each stylesheet the index names answers as CSS.
 name: Pages
 
 on:
@@ -72,8 +73,9 @@ jobs:
               id: deployment
               uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
 
-    # The deployed index and sign-in page must answer with the static copy's notice. Pages may take a moment to
-    # serve a new deployment, so the check is asked again for about two minutes before the job fails.
+    # Each of the nine deployed pages must answer 200 with the static copy's notice, and each stylesheet the index names
+    # 200 as CSS. Pages may take a moment to serve a new deployment, so the check is asked again for about two minutes
+    # before the job fails.
     check:
         name: Check the deployed tour
         needs: deploy
