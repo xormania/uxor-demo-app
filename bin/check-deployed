@@ -4,21 +4,23 @@
 declare(strict_types=1);
 
 /*
- * The check after a deployment of the static tour. The site's index and one inner page must each
- * answer 200 and carry the static copy's notice. The index is the dashboard, on the app layout, where the notice sits
- * beside the sidebar; the inner page is the sign-in page, on the auth layout, where it opens the page.
+ * The check after a deployment of the static tour. Each of its nine pages must answer 200 and carry the static copy's
+ * notice, and each stylesheet the index names must answer 200 as CSS. The index is the dashboard, on the app layout,
+ * where the notice sits beside the sidebar; on the auth layout's pages, such as the sign-in page, it opens the page.
  *
  *     php bin/check-deployed https://xormania.github.io/uxor-demo-app/
- *     php bin/check-deployed --self-test        # against three fake sites served on this machine's loopback
+ *     php bin/check-deployed --self-test        # against fake sites served on this machine's loopback
  *
- * Exit: 0 both pages answer with the notice; 1 a page does not (no answer counts as a failure); 2 bad usage (an
+ * Exit: 0 every page answers with the notice, and the stylesheet answers; 1 one does not (no answer counts as a
+ * failure); 2 bad usage (an
  * argument it does not know, --self-test given twice or with an address, or not exactly one site address).
  */
 
 const NOTICE = 'A static copy of the demo application';
-const INNER = 'login/';
+/** Each page of the static tour, as the site serves it: the index, then the eight inner pages. */
+const PAGES = ['', 'login/', 'signup/', 'forgot-password/', 'settings/profile/', 'settings/notifications/', 'settings/billing/', 'blank/', 'not-found/'];
 
-/** @return array{int, string} the status and body of a GET, following no redirect; 0 when nothing answered */
+/** @return array{int, string, string} status, body and media type of a GET without redirects; status 0: no answer */
 function fetch(string $url): array
 {
     $context = stream_context_create(['http' => ['method' => 'GET', 'ignore_errors' => true, 'timeout' => 30, 'follow_location' => 0, 'header' => "Cache-Control: no-cache\r\n"]]);
@@ -26,20 +28,77 @@ function fetch(string $url): array
     $headers = $http_response_header ?? [];
     $status = preg_match('#^HTTP/\S+\s+(\d{3})#', (string) ($headers[0] ?? ''), $match) ? (int) $match[1] : 0;
 
-    return [$status, false === $body ? '' : $body];
+    $type = '';
+    foreach ($headers as $header) {
+        if (preg_match('/^content-type:\s*([^;\s]+)/i', (string) $header, $match)) {
+            $type = strtolower($match[1]);
+        }
+    }
+
+    return [$status, false === $body ? '' : $body, $type];
+}
+
+/** @return list<string> the href of each stylesheet link in a page */
+function stylesheets(string $html): array
+{
+    $hrefs = [];
+    preg_match_all('/<link\b[^>]*>/i', $html, $links);
+    foreach ($links[0] as $link) {
+        if (preg_match('/\brel\s*=\s*["\']?[^"\'>]*\bstylesheet\b/i', $link) && preg_match('/\bhref\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s>]+))/i', $link, $href)) {
+            $hrefs[] = html_entity_decode($href[1].($href[2] ?? '').($href[3] ?? ''), ENT_QUOTES | ENT_HTML5);
+        }
+    }
+
+    return $hrefs;
+}
+
+/** An address a page names, made absolute against the page's own */
+function resolve(string $page, string $href): string
+{
+    if (preg_match('#^[a-z][a-z0-9+.-]*:#i', $href)) {
+        return $href;
+    }
+    if (str_starts_with($href, '//')) {
+        return (string) parse_url($page, PHP_URL_SCHEME).':'.$href;
+    }
+    if (str_starts_with($href, '/')) {
+        return (string) preg_replace('#^([a-z][a-z0-9+.-]*://[^/]+).*$#is', '$1', $page).$href;
+    }
+
+    return (string) preg_replace('#[^/]*$#', '', $page).$href;
 }
 
 /** @return list<array{kind: string, path: string, detail: string}> */
 function siteProblems(string $site): array
 {
     $problems = [];
-    foreach (['' => 'the index', INNER => 'an inner page'] as $path => $what) {
+    $index = null;
+    foreach (PAGES as $path) {
         [$status, $body] = fetch($site.$path);
         $url = $site.$path;
+        $what = '' === $path ? 'the index' : 'the page '.$path;
         if (200 !== $status) {
             $problems[] = ['kind' => 'status', 'path' => $url, 'detail' => \sprintf('%s: expected 200, %s', $what, 0 === $status ? 'nothing answered' : 'answered '.$status)];
-        } elseif (!str_contains($body, NOTICE)) {
+            continue;
+        }
+        if (!str_contains($body, NOTICE)) {
             $problems[] = ['kind' => 'notice', 'path' => $url, 'detail' => \sprintf('%s answered 200 without the notice "%s"', $what, NOTICE)];
+        }
+        if ('' === $path) {
+            $index = $body;
+        }
+    }
+    if (null !== $index) {
+        $hrefs = stylesheets($index);
+        if ([] === $hrefs) {
+            $problems[] = ['kind' => 'stylesheet', 'path' => $site, 'detail' => 'the index names no stylesheet'];
+        }
+        foreach ($hrefs as $href) {
+            $url = resolve($site, $href);
+            [$status, , $type] = fetch($url);
+            if (200 !== $status || 'text/css' !== $type) {
+                $problems[] = ['kind' => 'stylesheet', 'path' => $url, 'detail' => \sprintf('the index names it: expected 200 as text/css, %s', 0 === $status ? 'nothing answered' : 'answered '.$status.('' === $type ? '' : ' as '.$type))];
+            }
         }
     }
 
@@ -94,15 +153,37 @@ function selfTest(): int
     $tmp = sys_get_temp_dir().'/app-deployed-self-'.bin2hex(random_bytes(6));
     $page = static fn (string $body): string => "<!DOCTYPE html><html><head><title>x — xor</title></head><body>$body</body></html>";
     $notice = '<div>'.NOTICE.': its forms do not submit. <a href="https://xormania.github.io/uxor/">Back to the gallery</a></div>';
+    // the nine pages, the index linking its stylesheet; each other site differs from it in one way
+    $styled = static fn (string $body, string $href = '/assets/styles/app-1.css'): string => '<!DOCTYPE html><html><head><title>x — xor</title><link rel="stylesheet" href="'.$href.'"></head><body>'.$body.'</body></html>';
+    $inner = ['login', 'signup', 'forgot-password', 'settings/profile', 'settings/notifications', 'settings/billing', 'blank', 'not-found'];
+    $tour = static function (string $notice, array $drop = [], array $replace = []) use ($page, $styled, $inner): array {
+        $files = ['index.html' => $styled($notice.'<main id="main">Dashboard</main>'), 'assets/styles/app-1.css' => 'a{}', 'assets/styles/app-1.txt' => 'a{}'];
+        foreach ($inner as $path) {
+            $files[$path.'/index.html'] = $page($notice.$path);
+        }
+
+        return array_diff_key(array_replace($files, $replace), array_flip($drop));
+    };
     $sites = [
-        'good' => ['index.html' => $page($notice.'<main id="main">Dashboard</main>'), 'login/index.html' => $page($notice.'Sign in')],
-        'no-index' => ['login/index.html' => $page($notice.'Sign in')],
-        'no-notice' => ['index.html' => $page('<main id="main">Dashboard</main>'), 'login/index.html' => $page('Sign in')],
+        'good' => $tour($notice),
+        'no-index' => $tour($notice, ['index.html']),
+        'no-notice' => $tour(''),
+        'missing-page' => $tour($notice, ['settings/billing/index.html']),
+        'missing-stylesheet' => $tour($notice, ['assets/styles/app-1.css']),
+        'stylesheet-not-css' => $tour($notice, [], ['index.html' => $styled($notice.'<main id="main">Dashboard</main>', '/assets/styles/app-1.txt')]),
+        'no-stylesheet' => $tour($notice, [], ['index.html' => $page($notice.'<main id="main">Dashboard</main>')]),
+        // its router answers the stylesheet 404 as text/css, so that the status is judged apart from the type
+        'stylesheet-404' => $tour($notice, [], ['router.php' => '<?php if (str_ends_with($_SERVER["REQUEST_URI"], "/app-1.css")) { http_response_code(404); header("Content-Type: text/css"); echo "a{}"; return true; } return false;']),
     ];
     $expected = [
         'good' => [],
         'no-index' => ['status /'],
-        'no-notice' => ['notice /', 'notice /login/'],
+        'no-notice' => array_map(static fn (string $path): string => 'notice /'.$path, ['', ...array_map(static fn (string $p): string => $p.'/', $inner)]),
+        'missing-page' => ['status /settings/billing/'],
+        'missing-stylesheet' => ['stylesheet /assets/styles/app-1.css'],
+        'stylesheet-not-css' => ['stylesheet /assets/styles/app-1.txt'],
+        'no-stylesheet' => ['stylesheet /'],
+        'stylesheet-404' => ['stylesheet /assets/styles/app-1.css'],
     ];
     $servers = [];
     try {
@@ -114,7 +195,8 @@ function selfTest(): int
             $probe = stream_socket_server('tcp://127.0.0.1:0');
             $port = (int) substr(strrchr((string) stream_socket_get_name($probe, false), ':'), 1);
             fclose($probe);
-            $servers[$name] = [proc_open([PHP_BINARY, '-S', '127.0.0.1:'.$port, '-t', $tmp.'/'.$name], [0 => ['pipe', 'r'], 1 => ['file', '/dev/null', 'a'], 2 => ['file', '/dev/null', 'a']], $pipes), $port];
+            $router = is_file($tmp.'/'.$name.'/router.php') ? [$tmp.'/'.$name.'/router.php'] : [];
+            $servers[$name] = [proc_open([PHP_BINARY, '-S', '127.0.0.1:'.$port, '-t', $tmp.'/'.$name, ...$router], [0 => ['pipe', 'r'], 1 => ['file', '/dev/null', 'a'], 2 => ['file', '/dev/null', 'a']], $pipes), $port];
         }
         foreach ($servers as $name => [, $port]) {
             for ($i = 0; $i < 100 && false === ($socket = @fsockopen('127.0.0.1', $port, $errno, $errstr, 0.2)); ++$i) {

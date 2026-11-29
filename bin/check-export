@@ -8,9 +8,11 @@ declare(strict_types=1);
  *
  * - files: the nine pages are there, and so is the compiled assets' manifest. A missing index or not-found page fails
  *   by name, since the static host serves those two at the site's root and for every unknown address.
- * - links: every link, stylesheet, script, image and importmap address in every exported page points under the base
- *   path to a file the export holds (a directory address to its index.html). An address on another site is left
- *   alone; one on this site outside the base path fails, as it would on GitHub Pages.
+ * - links: every address an exported page names in an `a` or `link` href, a `script` or `img` src, a `form` action or
+ *   its import map's imports points under the base path to a file the export holds (a directory address to its
+ *   index.html). An address on another site is left alone; one on this site outside the base path fails, as it would
+ *   on GitHub Pages. Not read: `srcset`, `url()` inside the stylesheets and an import map's scopes, none of which the
+ *   app uses.
  *
  *     php bin/check-export --base-path=/uxor-demo-app <dir>
  *     php bin/check-export --self-test
@@ -52,7 +54,7 @@ function fileProblems(string $dir): array
     return $problems;
 }
 
-/** @return list<string> every address an exported page refers to: links, stylesheets, scripts, images and the importmap */
+/** @return list<string> the addresses a page names: a, link href; script, img src; form action; import map imports */
 function addresses(string $html): array
 {
     $document = \Dom\HTMLDocument::createFromString($html, LIBXML_NOERROR);
