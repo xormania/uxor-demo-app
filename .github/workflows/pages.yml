@@ -109,5 +109,5 @@ jobs:
                       echo "Attempt $attempt failed"
                       [ "$attempt" -lt 8 ] && sleep 15
                   done
-                  echo "::error::The deployed tour at $PAGE_URL does not answer with its notice"
+                  echo "::error::The deployed tour at $PAGE_URL fails the deployed-tour check: see the problems above"
                   exit 1
