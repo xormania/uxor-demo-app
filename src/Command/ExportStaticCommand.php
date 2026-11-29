@@ -155,8 +155,10 @@ final class ExportStaticCommand
         ), "remove Live's controller", $path);
 
         // AssetMapper prints absolute /assets/ URLs, which no base path changes (the compiled JS and CSS refer to each
-        // other relatively or through the importmap): the links, preloads and the importmap need the base path.
-        $html = self::checked(preg_replace('#(["\'])/assets/#', '$1'.$basePath.'/assets/', $html), 'prefix the asset URLs', $path);
+        // other relatively or through the importmap): the links, preloads and the importmap need the base path. An
+        // inline (data:) module of the importmap, which links a CSS file a script imports, writes its address in
+        // backticks.
+        $html = self::checked(preg_replace('#(["\'`])/assets/#', '$1'.$basePath.'/assets/', $html), 'prefix the asset URLs', $path);
 
         return self::addDemoNotice($html, $basePath, $path);
     }
