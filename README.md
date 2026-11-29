@@ -40,6 +40,10 @@ answers its health check.
 Open <https://localhost> and accept the certificate of Caddy's local authority. The app runs in development and answers
 on this machine's loopback only. `docker compose down` stops it.
 
+`docker compose down` keeps the named volumes, among them Caddy's data, which holds its local authority.
+`docker compose down -v` removes those volumes too, and the next start makes a new authority, whose certificate you
+accept again.
+
 On a Linux host the container runs as root and writes untracked files into the clone: `vendor/`, `assets/vendor/` and
 the files the package's install adds.
 - Git checkouts and pulls still work.
@@ -94,8 +98,8 @@ docker compose exec php php bin/console tailwind:build --watch
 Xdebug is off. Set `XDEBUG_MODE=debug` (or `develop`) on `docker compose up` to use it. The profiler toolbar is off;
 `PROFILER_COLLECT=1` in `.env.dev.local` collects profiles.
 
-The app is a development app with a published demo account. It refuses to boot in `prod` unless two things are set
-in the environment:
+The app is a development app with a published demo account, and its public copy is the static tour. It refuses to
+boot in `prod` unless two things are set in the environment:
 - `UXOR_DEMO_ALLOW_PRODUCTION=1` (`.env` sets `0`);
 - an `APP_SECRET` of at least 32 characters, which is none of the committed development or test values and none of
   the usual placeholders.
@@ -105,8 +109,9 @@ temporary clone of `HEAD` it does four things:
 - installs with `composer install --no-dev`;
 - checks that no package of `require-dev` is installed;
 - builds the stylesheet and the assets as production does;
-- requests every route that takes GET. Each must answer 200, or 404 for the not-found page, with its stylesheets
-  and scripts.
+- requests every route that takes GET and has no parameter. Each must answer 200, or 404 for the not-found page,
+  with its stylesheets and scripts. A GET route with a parameter fails the check, which has no value to give it.
+  A route that takes no GET, such as the sign-out, is not requested, and the output says so.
 
 CI runs it in every run, as *Production boot check*. To run it by hand, in the runtime:
 
@@ -150,6 +155,12 @@ Packagist for the packages):
 docker compose run --rm --no-deps --entrypoint php php bin/check-install
 ```
 
+It also runs the package's own tools in the clone, each of which must write nothing that is not ignored:
+- `uxor setup`, as a preview, must change no committed file;
+- `uxor environment`'s report must show each capability the record lists. No probe is run, so nothing is executed
+  to prove that a capability works.
+- Mago runs natively, through the steps of CI's Mago check: the formatter's check, the lint and the analysis.
+
 It exits 0 when every phase passes, 1 when one fails, and 2 when a phase could not run, which is neither a pass nor a
 failure.
 
@@ -176,6 +187,56 @@ Every locked package, with no installed dependencies needed:
 ```sh
 docker compose run --rm --no-deps --entrypoint composer php show --locked
 ```
+
+## The static tour
+
+The static tour is a read-only copy of the app's pages on GitHub Pages, at <https://xormania.github.io/uxor-demo-app/>.
+That address answers only once GitHub Pages is enabled for this repository, with GitHub Actions as its source.
+
+**How it is built.** The `Pages` workflow (`.github/workflows/pages.yml`) builds the tour on every push to `master`,
+and when started by hand. A run started by hand from another branch builds and checks the tour but does not deploy it.
+The build runs in the app's own runtime image, in the development environment with debug off (`APP_DEBUG=0`):
+
+1. It compiles the stylesheet and the assets.
+2. It exports the pages under the base path `/uxor-demo-app`.
+3. It checks that every page, link and asset of the export resolves.
+4. It deploys, then checks that each of the nine deployed pages answers with the tour's notice, and that the index's
+   stylesheet answers as CSS.
+
+To build the same tour locally, into `../tour/site`, outside the app:
+
+```sh
+mkdir -p ../tour
+docker compose run --build --rm --no-deps -e APP_DEBUG=0 -v "$PWD/../tour:/tour" --entrypoint sh php -euc '
+    composer install --no-interaction --no-progress
+    php bin/console tailwind:build --minify
+    php bin/console asset-map:compile
+    php bin/console app:export-static /tour/site --base-path=/uxor-demo-app
+    php bin/check-export --base-path=/uxor-demo-app /tour/site
+'
+```
+
+`--build` is there for the same reason as in the start command.
+
+The export refuses a directory inside the app, and one that is not empty, so no earlier export is mixed in. The
+compile leaves `public/assets/`, which the running app then serves in place of the sources. Delete that folder to see
+changes to the JavaScript or CSS again.
+
+**How the tour differs from the running app:**
+- No form submits: not sign-in, sign-up, forgot password, profile, notifications or sign-out. There is no sign-in, no
+  session and no CSRF check.
+- A query string changes nothing, because each address is one saved file.
+- Every page carries one line, "A static copy of the demo application: its forms do not submit", with a link back to
+  UXor's gallery. It sits at the top of the column beside the sidebar on the dashboard and the settings pages, and at
+  the top of the page elsewhere.
+- Nine pages are exported: the dashboard, sign-in, sign-up, forgot password, the three settings pages, the blank page
+  and the not-found page. The revenue assistant answers on the server and is left out, and so is sign-out.
+- The not-found page is exported at `/uxor-demo-app/not-found/`. Any other missing address gets GitHub Pages' own
+  404.
+- The stylesheet, scripts and icons are the same compiled files the running app serves, under the base path.
+- The navbar's *Showcase* menu is left out of the tour, as it is in UXor's own static copy. The navbar renders it only
+  when the request is not an export (`_navbar_nav.html.twig`), and the export marks its requests so
+  (`ExportStaticCommand.php`).
 
 ## Update UXor
 
