@@ -120,8 +120,8 @@ final class ExportStaticCommand
     }
 
     /**
-     * A page as the static tour saves it: without Live's controller, with its asset URLs under the base path, and with
-     * the notice that its forms do not submit.
+     * A page as the static tour saves it: without Live's controller, with its asset URLs under the base path, with forms
+     * that do not submit (StaticTourForms), and with the notice that they do not.
      */
     public static function rewrite(string $html, string $basePath, string $path): string
     {
@@ -156,7 +156,8 @@ final class ExportStaticCommand
             $path,
         );
 
-        return self::addDemoNotice($html, $basePath, $path);
+        // Unlike the source's export, whose forms still post: a static host answers no form, so none submits
+        return StaticTourForms::rewrite(self::addDemoNotice($html, $basePath, $path), $path);
     }
 
     /**
