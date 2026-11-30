@@ -13,6 +13,9 @@ declare(strict_types=1);
  *   the base path to a file the export holds (a directory address to its index.html). An address on another site is
  *   left alone; one on this site outside the base path fails, as it would on GitHub Pages. Not read: `srcset`, `url()`
  *   inside the stylesheets and an import map's scopes, none of which the app uses.
+ * - forms: no exported page holds a form that can submit, since the static host answers none. Every form is a dialog
+ *   form, no element has a formmethod or formaction, and no CSRF field is left (an input carrying the csrf-protection
+ *   controller or named _csrf_token, whose controller sets a cookie on submit), anywhere in the page.
  *
  *     php bin/check-export --base-path=/uxor-demo-app <dir>
  *     php bin/check-export --self-test
@@ -127,9 +130,9 @@ function target(string $address, string $page, string $base): array
 }
 
 /** @return list<array{kind: string, path: string, detail: string}> */
-function linkProblems(string $dir, string $base): array
+/** @return list<string> every page of the export, by its file in it, sorted */
+function pages(string $dir): array
 {
-    $problems = [];
     $iterator = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($dir, FilesystemIterator::SKIP_DOTS));
     $pages = [];
     foreach ($iterator as $file) {
@@ -138,13 +141,46 @@ function linkProblems(string $dir, string $base): array
         }
     }
     sort($pages);
-    foreach ($pages as $page) {
+
+    return $pages;
+}
+
+function linkProblems(string $dir, string $base): array
+{
+    $problems = [];
+    foreach (pages($dir) as $page) {
         foreach (array_unique(addresses((string) file_get_contents($dir.'/'.$page))) as $address) {
             [$file, $why] = target($address, $page, $base);
             if (null !== $why) {
                 $problems[] = problem('outside', $page, $address.': '.$why);
             } elseif (null !== $file && !is_file($dir.'/'.$file) && !is_file($dir.'/'.$file.'/index.html')) {
                 $problems[] = problem('broken', $page, $address.': no '.$file.' in the export');
+            }
+        }
+    }
+
+    return $problems;
+}
+
+/** @return list<array{kind: string, path: string, detail: string}> each way a page's forms can submit */
+function formProblems(string $dir): array
+{
+    $problems = [];
+    foreach (pages($dir) as $page) {
+        $document = \Dom\HTMLDocument::createFromString((string) file_get_contents($dir.'/'.$page), LIBXML_NOERROR);
+        foreach ($document->querySelectorAll('form') as $i => $form) {
+            $method = $form->getAttribute('method');
+            if (null === $method || 'dialog' !== strtolower($method)) {
+                $problems[] = problem('form', $page, \sprintf('form %d %s, so it submits', $i + 1, null === $method ? 'has no method' : 'has the method '.$method));
+            }
+        }
+        foreach ($document->querySelectorAll('[formmethod], [formaction]') as $element) {
+            $problems[] = problem('form', $page, \sprintf('a %s has %s, which submits its form', strtolower($element->tagName), $element->hasAttribute('formmethod') ? 'formmethod' : 'formaction'));
+        }
+        foreach ($document->querySelectorAll('input') as $input) {
+            $controllers = preg_split('/\s+/', trim((string) $input->getAttribute('data-controller'))) ?: [];
+            if (in_array('csrf-protection', $controllers, true) || '_csrf_token' === $input->getAttribute('name')) {
+                $problems[] = problem('form', $page, 'a CSRF field is left, whose controller sets a cookie on submit: '.$input->getAttribute('name'));
             }
         }
     }
@@ -362,4 +398,4 @@ if (null !== $wrong) {
     exit(2);
 }
 $dir = rtrim((string) realpath($dir), '/');
-exit(report([...fileProblems($dir), ...linkProblems($dir, $base)]));
+exit(report([...fileProblems($dir), ...linkProblems($dir, $base), ...formProblems($dir)]));
