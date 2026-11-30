@@ -21,7 +21,7 @@ site.
 
 ## Run it
 
-You need Docker Engine with Compose v2, and nothing else: no PHP, Composer or Node.js on the machine. The first start
+You need git, Docker Engine with Compose v2 and a browser: no PHP, Composer or Node.js on the machine. The first start
 needs the network, for the images, the Composer packages and the importmap packages.
 
 ```sh
@@ -33,12 +33,23 @@ docker compose up --build --wait
 `--build` is there because every clone on a machine shares the image's name. Without it, Compose would reuse an
 image that another clone or an older version of this one built, which can serve an unstyled page.
 
+With one clone on the machine, nothing more is needed. A second clone shares the first one's names. Compose names the
+project after the directory, so a second directory also called `uxor-demo-app` takes over the first one's container,
+and `--build` gives the image's name to the second clone's build. To keep the first clone as it is, start the second
+under names of its own, and use them on every `docker compose` command in that clone:
+
+```sh
+COMPOSE_PROJECT_NAME=uxor-demo-app-2 IMAGES_PREFIX=uxor-demo-app-2- docker compose up --build --wait
+```
+
 In a fresh clone, the container then installs the locked Composer dependencies (`composer install`). Composer's scripts
 clear the cache, install the bundles' assets and download the importmap packages. `--wait` returns once the server
 answers its health check.
 
-Open <https://localhost> and accept the certificate of Caddy's local authority. The app runs in development and answers
-on this machine's loopback only. `docker compose down` stops it.
+Open <https://localhost>. The browser warns about the certificate, and accepting it is expected here. Caddy, in the
+container, issued it from a local authority of its own, "Caddy Local Authority", which it keeps in its data volume and
+which nothing on your machine trusts. `curl` refuses the certificate for the same reason unless given `-k`. The app
+runs in development and answers on this machine's loopback only. `docker compose down` stops it.
 
 `docker compose down` keeps the named volumes, among them Caddy's data, which holds its local authority.
 `docker compose down -v` removes those volumes too, and the next start makes a new authority, whose certificate you
@@ -59,8 +70,13 @@ docker compose run --rm php chown -R $(id -u):$(id -g) .
 ```
 
 If 80 or 443 is taken on your machine, choose other ports: set all three, `HTTP_PORT`, `HTTPS_PORT` and `HTTP3_PORT`.
-Compose publishes 443 for HTTPS and HTTP/3 unless told otherwise.
-- With HTTPS on another port, open `https://localhost:<HTTPS_PORT>`, and add that port to every address below.
+Compose publishes 443 for HTTPS and HTTP/3 unless told otherwise. For HTTPS on 8443:
+
+```sh
+HTTP_PORT=8080 HTTPS_PORT=8443 HTTP3_PORT=8443 docker compose up --build --wait
+```
+
+- Open <https://localhost:8443> (`https://localhost:<HTTPS_PORT>`), and add that port to every address below.
 - The HTTP port then redirects to `https://localhost/`, without a port, which is 443 and so whatever else answers
   there.
 
@@ -73,10 +89,15 @@ SERVER_NAME=:80 HTTP_PORT=8080 HTTPS_PORT=8443 HTTP3_PORT=8443 DEFAULT_URI=http:
 
 and open <http://localhost:8080>.
 
-Every page is open without signing in; the dashboard at `/` too. To sign in, open `/login` (<https://localhost/login>)
-and use the demo account, which the sign-in page shows: `demo@example.com`, password `demo`. The dashboard follows.
-Signing in adds a *Sign out* button to the navbar, beside the avatar and the name "xormania", which show either way.
-*Sign out* brings you back to the sign-in page.
+Every page is open without signing in; the dashboard at `/` too. To sign in, open `/login` at the address you started:
+- <https://localhost/login> on the default ports, 80 and 443;
+- `https://localhost:<HTTPS_PORT>/login` with HTTPS on another port, such as <https://localhost:8443/login>;
+- `http://localhost:<HTTP_PORT>/login` for plain HTTP, such as <http://localhost:8080/login>.
+
+Use the demo account, which the sign-in page shows: `demo@example.com`, password `demo`. The dashboard follows.
+Signing in adds a *Sign out* button to the navbar of the dashboard and the revenue assistant. It sits beside the avatar
+and the name "xormania", which those two pages show either way. The settings pages' navbar has none of the three, as in
+UXor 0.3.5's demo, so sign out from the dashboard. *Sign out* brings you back to the sign-in page.
 
 Each time the container starts the server, it first builds the stylesheet (`tailwind:build`), so the first page is
 styled. Other commands run in the container skip that build.
@@ -226,8 +247,9 @@ compile leaves `public/assets/`, which the running app then serves in place of t
 changes to the JavaScript or CSS again.
 
 **How the tour differs from the running app:**
-- No form submits: not sign-in, sign-up, forgot password, profile, notifications or sign-out. There is no sign-in, no
-  session and no CSRF check.
+- No form submits: not sign-in, sign-up, forgot password, profile or notifications. Each form is still on its page,
+  but the export makes it send nothing and takes out its CSRF field. There is no sign-in, no session and no CSRF check,
+  so no page has a *Sign out* button.
 - A query string changes nothing, because each address is one saved file.
 - Every page carries one line, "A static copy of the demo application: its forms do not submit", with a link back to
   UXor's gallery. It sits at the top of the column beside the sidebar on the dashboard and the settings pages, and at
