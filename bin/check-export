@@ -129,7 +129,6 @@ function target(string $address, string $page, string $base): array
     return [$file, null];
 }
 
-/** @return list<array{kind: string, path: string, detail: string}> */
 /** @return list<string> every page of the export, by its file in it, sorted */
 function pages(string $dir): array
 {
@@ -145,6 +144,7 @@ function pages(string $dir): array
     return $pages;
 }
 
+/** @return list<array{kind: string, path: string, detail: string}> */
 function linkProblems(string $dir, string $base): array
 {
     $problems = [];
