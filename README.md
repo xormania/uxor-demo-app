@@ -247,7 +247,8 @@ CI (`.github/workflows/ci.yml`) runs on every push and pull request, and when st
 - *Install check*: `bin/check-install`, with the package's Mago checks;
 - *Production boot check*: `bin/check-no-dev`, after its own self-test;
 - *PHPUnit*, in the started app;
-- *Browser tests (Chromium)*, against the app on plain HTTP at 8080, with no retries.
+- *Browser tests (Chromium)*: `bin/browser-tests`, after its own self-test, against the app on plain HTTP at 8080, with
+  no retries.
 
 Every job, and every step that waits, has a time limit.
 
