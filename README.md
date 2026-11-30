@@ -1,44 +1,256 @@
 # UXor demo app
 
-A Symfony application that shows [UXor](https://github.com/xormania/uxor)'s components and page layouts working
-together. UXor is installed here the way any application installs it.
+A small Symfony application built from [UXor](https://github.com/xormania/uxor)'s components and page layouts: a
+dashboard, sign-in pages, settings pages and a revenue assistant. It is a port of the example application that UXor
+0.3.5 carried, and it installs UXor the way any application does: with Composer and `ux:install` from the tagged kit,
+and with no path into a UXor checkout. UXor's recipe gallery is at <https://xormania.github.io/uxor/>.
+
+| Page | Address |
+|---|---|
+| Dashboard | `/` |
+| Sign in, sign up, forgot password | `/login`, `/signup`, `/forgot-password` |
+| Settings: profile, notifications, billing | `/settings/profile`, `/settings/notifications`, `/settings/billing` |
+| Not found (answers 404) | `/not-found` |
+| Blank page | `/blank` |
+| Revenue assistant | `/revenue-assistant` |
+
+The revenue assistant takes a request such as "Show weekly revenue", "Show yearly revenue" or "Show all-time revenue",
+and opens the dashboard on that period. With JavaScript it answers as a stream of events; without, it redirects.
+Signing out is a POST to `/logout`, from the navbar's button. The navbar's *Showcase* menu links to UXor's public
+site.
 
 ## Run it
 
-With Docker, from a fresh clone:
+You need Docker Engine with Compose v2, and nothing else: no PHP, Composer or Node.js on the machine. The first start
+needs the network, for the images, the Composer packages and the importmap packages.
 
 ```sh
-docker compose up --wait
+git clone https://github.com/xormania/uxor-demo-app.git
+cd uxor-demo-app
+docker compose up --build --wait
 ```
 
-Then open https://localhost and accept the certificate of Caddy's local authority. The app answers on this machine's
-loopback only. `docker compose down` stops it.
+`--build` is there because every clone on a machine shares the image's name. Without it, Compose would reuse an
+image that another clone or an older version of this one built, which can serve an unstyled page.
 
-To use other ports, set all three: `HTTP_PORT`, `HTTPS_PORT` and `HTTP3_PORT` (Compose publishes 443 for HTTPS
-and HTTP/3 unless told otherwise). For plain HTTP, for a browser in a container that reaches this machine through
-its loopback:
+In a fresh clone, the container then installs the locked Composer dependencies (`composer install`). Composer's scripts
+clear the cache, install the bundles' assets and download the importmap packages. `--wait` returns once the server
+answers its health check.
+
+Open <https://localhost> and accept the certificate of Caddy's local authority. The app runs in development and answers
+on this machine's loopback only. `docker compose down` stops it.
+
+On a Linux host the container runs as root and writes untracked files into the clone: `vendor/`, `assets/vendor/` and
+the files the package's install adds.
+- Git checkouts and pulls still work.
+- Deleting the clone, `git clean -fdx`, and editing those files fail for your own user until you take the files back.
+  A `git clean` that fails halfway leaves a partial `vendor/`. The next start then skips `composer install`, the
+  stylesheet build fails, and the container never becomes healthy.
+
+This is the command from the upstream template (Symfony Docker). Run it with the same `COMPOSE_PROJECT_NAME` and
+`IMAGES_PREFIX` as the start, if you set them:
 
 ```sh
-SERVER_NAME=:80 HTTP_PORT=8080 HTTPS_PORT=8443 HTTP3_PORT=8443 DEFAULT_URI=http://localhost:8080 docker compose up --wait
+docker compose run --rm php chown -R $(id -u):$(id -g) .
 ```
 
-and open http://localhost:8080.
+If 80 or 443 is taken on your machine, choose other ports: set all three, `HTTP_PORT`, `HTTPS_PORT` and `HTTP3_PORT`.
+Compose publishes 443 for HTTPS and HTTP/3 unless told otherwise.
+- With HTTPS on another port, open `https://localhost:<HTTPS_PORT>`, and add that port to every address below.
+- The HTTP port then redirects to `https://localhost/`, without a port, which is 443 and so whatever else answers
+  there.
+
+For plain HTTP, with no redirect, choose free ports, such as 8080 and 8443 here. That also suits a browser in a
+container that reaches this machine through its loopback:
+
+```sh
+SERVER_NAME=:80 HTTP_PORT=8080 HTTPS_PORT=8443 HTTP3_PORT=8443 DEFAULT_URI=http://localhost:8080 docker compose up --build --wait
+```
+
+and open <http://localhost:8080>.
+
+Every page is open without signing in; the dashboard at `/` too. To sign in, open `/login` (<https://localhost/login>)
+and use the demo account, which the sign-in page shows: `demo@example.com`, password `demo`. The dashboard follows.
+Signing in adds a *Sign out* button to the navbar, beside the avatar and the name "xormania", which show either way.
+*Sign out* brings you back to the sign-in page.
+
+Each time the container starts the server, it first builds the stylesheet (`tailwind:build`), so the first page is
+styled. Other commands run in the container skip that build.
+- On the first start in a fresh volume, the build downloads the pinned Tailwind binary, v4.3.5, from its GitHub
+  release into `var/tailwind/`. That start needs the network. Later starts in the same volume reuse the binary.
+- The build checks the binary against the release's `sha256sums.txt`. If that file, or the binary's line in it, cannot
+  be fetched, TailwindBundle skips the check without a word. It held for v4.3.5.
+- If the build fails, or takes more than 300 seconds, the start stops with "The stylesheet build failed".
+- Compose's `restart: unless-stopped` then starts the container again, until the build succeeds or you stop it with
+  `docker compose down`.
+
+Nothing rebuilds the stylesheet after that start. The server runs with FrankenPHP's `--watch`, which restarts its PHP
+workers when files change, but no Tailwind watcher runs. To rebuild the stylesheet while you edit templates:
+
+```sh
+docker compose exec php php bin/console tailwind:build --watch
+```
+
+Xdebug is off. Set `XDEBUG_MODE=debug` (or `develop`) on `docker compose up` to use it. The profiler toolbar is off;
+`PROFILER_COLLECT=1` in `.env.dev.local` collects profiles.
+
+The app is a development app with a published demo account. It refuses to boot in `prod` unless two things are set
+in the environment:
+- `UXOR_DEMO_ALLOW_PRODUCTION=1` (`.env` sets `0`);
+- an `APP_SECRET` of at least 32 characters, which is none of the committed development or test values and none of
+  the usual placeholders.
+
+`bin/check-no-dev` checks that the app boots and renders in production without its development packages. In a
+temporary clone of `HEAD` it does four things:
+- installs with `composer install --no-dev`;
+- checks that no package of `require-dev` is installed;
+- builds the stylesheet and the assets as production does;
+- requests every route that takes GET. Each must answer 200, or 404 for the not-found page, with its stylesheets
+  and scripts.
+
+CI runs it in every run, as *Production boot check*. To run it by hand, in the runtime:
+
+```sh
+docker compose run --rm --no-deps --entrypoint php php bin/check-no-dev
+```
+
+### Icons
+
+Every icon the pages render is a committed SVG under `assets/icons/`. Iconify is not asked at run time
+(`ux_icons.iconify.on_demand: false`), and a missing icon is an error (`ignore_not_found: false`). So an icon that you
+add to a template answers 500 until it is imported. Import it in the runtime, which needs the network, then commit the
+SVG:
+
+```sh
+docker compose exec php php bin/console ux:icons:import flowbite:<name>
+```
+
+Icons get no default size (`config/packages/ux_icons.yaml`), as in UXor's own test host. Some recipes size theirs
+through their container; `Avatar:Fallback` is one.
 
 ## UXor in this app
 
-UXor is installed the way its guides at tag 0.3.5 describe, with no path into a UXor checkout: the Composer
-development package `xormania/uxor` 0.3.5 in `require-dev`, and 42 recipes, each by
-`php bin/console ux:install <recipe> --kit=https://github.com/xormania/uxor:0.3.5`. `uxor-install.json` records the
-kit's commit (`fee660e9f9ef67b88a30fb850c8f6fd344d9b6b0`), every recipe in install order and every file the package
-writes, and `bin/check-install` proves the committed recipe files equal a fresh install. Every file an install
-generates is generated in the app's runtime container:
+UXor is installed the way its guides at tag 0.3.5 describe:
+- the Composer development package `xormania/uxor` 0.3.5, in `require-dev`;
+- 42 recipes, each by `php bin/console ux:install <recipe> --kit=https://github.com/xormania/uxor:0.3.5`.
+
+`uxor-install.json` is the install record. It holds:
+- the kit's address, tag and commit (`fee660e9f9ef67b88a30fb850c8f6fd344d9b6b0`);
+- the package and its version;
+- every recipe, in install order;
+- every file the package writes, committed or ignored, and the edits made to them;
+- every local change made since the install. There are none yet.
+
+`bin/check-install` proves that the app holds UXor as the record says: a fresh clone of `HEAD`, installed with Composer,
+leaves every committed file unchanged, and the committed recipe files equal a fresh `ux:install` of the recorded
+recipes at the recorded revision. It runs in the app's runtime container and needs the network (GitHub for the kit,
+Packagist for the packages):
 
 ```sh
 docker compose run --rm --no-deps --entrypoint php php bin/check-install
 ```
 
-Resolved versions: Symfony 8.1.12, Symfony UX 3.8.0 (Twig components, Turbo, Chart.js, StimulusBundle, Toolkit) and
-UX Icons 3.8.1, Twig 3.31.1, TailwindBundle 1.0.0 with Tailwind v4.3.5, `twig-tailwind-extra` 1.5.0, Symfony AI
-Mate 1.0.0-BETA1, the Flowbite stylesheet 4.0.2 and chart.js 4.5.1. The runtime runs PHP 8.5; the lock resolves for
-PHP 8.4 (`config.platform.php` 8.4.1). The profiler toolbar is off; `PROFILER_COLLECT=1` in `.env.dev.local` collects
-profiles.
+It exits 0 when every phase passes, 1 when one fails, and 2 when a phase could not run, which is neither a pass nor a
+failure.
+
+The files copied from UXor carry the attribution in `NOTICE`.
+
+### Resolved versions
+
+From `composer.lock`, `importmap.php`, `config/packages/symfonycasts_tailwind.yaml` and the `Dockerfile`:
+
+| What | Version |
+|---|---|
+| PHP | The lock resolves for PHP 8.4 (`config.platform.php` 8.4.1). The runtime runs PHP 8.5: `dunglas/frankenphp:1-php8.5`, pinned by digest. |
+| Symfony | The 8.1 line: `symfony/framework-bundle` 8.1.12, and the other components between 8.1.0 and 8.1.13 |
+| Symfony UX | StimulusBundle, Twig components, Turbo and Chart.js 3.8.0; UX Icons 3.8.1; the UX Toolkit 3.8.0 (development) |
+| Twig | `twig/twig` 3.31.1, `twig/html-extra` 3.31.1, `twig/extra-bundle` and `twig/intl-extra` 3.31.0 |
+| Tailwind | TailwindBundle 1.0.0, with the Tailwind binary v4.3.5 |
+| `tales-from-a-dev/twig-tailwind-extra` | 1.5.0 |
+| UXor | `xormania/uxor` 0.3.5 (development) |
+| Symfony AI Mate | 1.0.0-BETA1 (development). The package needs it, so `minimum-stability` is `beta` with `prefer-stable`. |
+| Importmap packages | the Flowbite stylesheet 4.0.2; `chart.js` 4.5.1, with its color library 0.3.4; Hotwired Stimulus 3.2.2 and Turbo 8.0.23 (`importmap.php` names each package) |
+
+Every locked package, with no installed dependencies needed:
+
+```sh
+docker compose run --rm --no-deps --entrypoint composer php show --locked
+```
+
+## Update UXor
+
+UXor's guides at 0.3.5 give the procedure: the package's README, *Update an existing installation*, and `FOR-AGENTS.md`,
+*Updating*. Here it takes these steps, each run in the runtime container:
+
+1. Choose the new tag, and keep it explicit: without one, `ux:install` takes the kit's default branch.
+2. Update the package. The constraint `^0.3.5` stays below 0.4.0, so for a later minor version require it instead:
+
+   ```sh
+   docker compose run --rm --no-deps --entrypoint composer php update xormania/uxor
+   docker compose run --rm --no-deps --entrypoint composer php require --dev "xormania/uxor:^<version>"
+   ```
+
+3. Reinstall every recipe that `uxor-install.json` lists, in its order, at the new tag, with `--force`:
+
+   ```sh
+   docker compose run --rm --no-deps --entrypoint php php bin/console ux:install <recipe> --kit=https://github.com/xormania/uxor:<version> --force
+   ```
+
+4. Review `git diff`. Reconcile any local change the record lists, and add the changes you keep to it.
+5. If the templates now use other icons, lock them again with `php bin/console ux:icons:lock`. For that one command,
+   turn on Iconify's `on_demand` (`config/packages/ux_icons.yaml`).
+6. In `uxor-install.json`, update the kit's tag and commit and the package's version. Then run `bin/check-install`.
+7. Run the tests and the page screenshots, as *Tests* below describes. A screenshot that no longer matches is a finding
+   about the update; never regenerate a baseline to make it pass.
+8. Update the versions in this README.
+
+## Tests
+
+The PHP tests need the built stylesheet: without it, every page answers 500 under PHPUnit. The stylesheet lives in
+`var/`, which is each container's own volume, so a file that one `docker compose run` writes there is gone in the
+next. Run the tests in the started app, which built the stylesheet as it started:
+
+```sh
+docker compose up --build --wait
+docker compose exec php bin/phpunit
+```
+
+Without a terminal, as in CI, add `-T`: `docker compose exec -T php bin/phpunit`.
+
+The browser tests run in the pinned Playwright image, against the running app.
+- Besides Docker, they need Node.js on this machine, for the test runner: install it with `npm ci`, once.
+- `bin/browser-tests` starts the image's browser server on the loopback, runs `npx playwright test` with the arguments
+  you give, and stops the server afterwards.
+
+```sh
+npm ci
+SERVER_NAME=:80 HTTP_PORT=8080 HTTPS_PORT=8443 HTTP3_PORT=8443 DEFAULT_URI=http://localhost:8080 docker compose up --build --wait
+APP_URL=http://localhost:8080 bin/browser-tests                # every browser test
+APP_URL=http://localhost:8080 bin/browser-tests --grep blank   # one page's tests
+```
+
+`APP_URL` is required, and it must name its port (`http://localhost:8080`, not `http://localhost`), because an
+address without one can reach another server on 80 or 443. The port must also be one that this checkout's Compose
+project publishes for its running app.
+- If you started the app under another project name (`COMPOSE_PROJECT_NAME` or `docker compose -p`), set the same
+  `COMPOSE_PROJECT_NAME` for `bin/browser-tests`.
+- For an app run without Compose, set `APP_OUTSIDE_COMPOSE=1`.
+
+In every other case the runner starts nothing and says why.
+
+The page screenshots are compared with the 18 reference baselines in `tests/e2e/screenshots/`, at Playwright's default
+tolerance. Those are UXor 0.3.5's own screenshots, unchanged; their SHA-256 digests are in `SHA256SUMS`. A comparison
+never writes a screenshot. Screenshots are taken with reduced motion. That is also when the navbar's avatar shows the
+still mascot (`mascot-still.png`) instead of the moving one, as it does for any visitor who asks for less motion.
+
+CI (`.github/workflows/ci.yml`) runs on every push and pull request, and when started by hand, in four jobs:
+- *Install check*: `bin/check-install`, with the package's Mago checks;
+- *Production boot check*: `bin/check-no-dev`, after its own self-test;
+- *PHPUnit*, in the started app;
+- *Browser tests (Chromium)*, against the app on plain HTTP at 8080, with no retries.
+
+Every job, and every step that waits, has a time limit.
+
+## License
+
+MIT, in `LICENSE`. The files copied from UXor carry their attribution in `NOTICE`.

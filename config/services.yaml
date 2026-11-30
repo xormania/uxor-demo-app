@@ -19,5 +19,14 @@ services:
     App\:
         resource: '../src/'
 
+    # The Content Security Policy nonces of the current request (App\Security\CspNonce): Twig globals printed by
+    # the layouts (config/packages/app_twig.yaml), put in the policy by App\EventListener\SecurityHeadersListener.
+    app.csp_nonce.script:
+        class: App\Security\CspNonce
+        arguments: { $directive: script-src }
+    app.csp_nonce.style:
+        class: App\Security\CspNonce
+        arguments: { $directive: style-src }
+
     # add more service definitions when explicit configuration is needed
     # please note that last definitions always *replace* previous ones
