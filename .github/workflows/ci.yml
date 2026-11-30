@@ -166,6 +166,11 @@ jobs:
               timeout-minutes: 5
               run: npm ci --no-audit --no-fund
 
+            # bin/browser-tests' own logic, before it is used: offline, against a stand-in docker on its PATH
+            - name: Test the browser test script
+              timeout-minutes: 2
+              run: bin/browser-tests --self-test
+
             - name: Build the runtime image
               timeout-minutes: 10
               run: docker compose build php
