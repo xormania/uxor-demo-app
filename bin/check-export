@@ -1,0 +1,401 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+/*
+ * The check of an exported static tour, over the directory `app:export-static` wrote:
+ *
+ * - files: the nine pages are there, and so is the compiled assets' manifest. A missing index or not-found page fails
+ *   by name, since the static host serves those two at the site's root and for every unknown address.
+ * - links: every address an exported page names in an `a` or `link` href, a `script` or `img` src, a `form` action or
+ *   its import map's imports, and every stylesheet an inline (`data:`) module of its import map links, points under
+ *   the base path to a file the export holds (a directory address to its index.html). An address on another site is
+ *   left alone; one on this site outside the base path fails, as it would on GitHub Pages. Not read: `srcset`, `url()`
+ *   inside the stylesheets and an import map's scopes, none of which the app uses.
+ * - forms: no exported page holds a form that can submit, since the static host answers none. Every form is a dialog
+ *   form, no element has a formmethod or formaction, and no CSRF field is left (an input carrying the csrf-protection
+ *   controller or named _csrf_token, whose controller sets a cookie on submit), anywhere in the page.
+ *
+ *     php bin/check-export --base-path=/uxor-demo-app <dir>
+ *     php bin/check-export --self-test
+ *
+ * The base path is required and may come before or after the directory, as --base-path=<path> or --base-path <path>;
+ * --base-path=/ names a site served at the root.
+ *
+ * Exit: 0 passed; 1 failed; 2 bad usage (an argument it does not know, an option given twice, no directory or more
+ * than one, or a base path that is not a URL path).
+ */
+
+/** Each page of the static tour as the export saves it, at the app's paths (the source's /demo pages, at the root). */
+const PAGES = [
+    'index.html', 'login/index.html', 'signup/index.html', 'forgot-password/index.html', 'settings/profile/index.html',
+    'settings/notifications/index.html', 'settings/billing/index.html', 'blank/index.html', 'not-found/index.html',
+];
+const REQUIRED = ['assets/manifest.json'];
+
+function problem(string $kind, string $path, string $detail): array
+{
+    return ['kind' => $kind, 'path' => $path, 'detail' => $detail];
+}
+
+/** @return list<array{kind: string, path: string, detail: string}> */
+function fileProblems(string $dir): array
+{
+    $problems = [];
+    foreach ([...PAGES, ...REQUIRED] as $file) {
+        if (!is_file($dir.'/'.$file)) {
+            $why = match ($file) {
+                'index.html' => 'the index page is missing: the site\'s root answers 404',
+                'not-found/index.html' => 'the not-found page is missing',
+                default => 'missing from the export',
+            };
+            $problems[] = problem('missing', $file, $why);
+        }
+    }
+
+    return $problems;
+}
+
+/** @return list<string> the addresses a page names: a, link href; script, img src; form action; import map imports */
+function addresses(string $html): array
+{
+    $document = \Dom\HTMLDocument::createFromString($html, LIBXML_NOERROR);
+    $found = [];
+    foreach (['a[href]' => 'href', 'link[href]' => 'href', 'script[src]' => 'src', 'img[src]' => 'src', 'form[action]' => 'action'] as $selector => $attribute) {
+        foreach ($document->querySelectorAll($selector) as $element) {
+            $found[] = (string) $element->getAttribute($attribute);
+        }
+    }
+    foreach ($document->querySelectorAll('script[type="importmap"]') as $script) {
+        $map = json_decode((string) $script->textContent, true);
+        foreach (is_array($map) ? (array) ($map['imports'] ?? []) : [] as $url) {
+            if (is_string($url)) {
+                // an inline module: AssetMapper writes one for the CSS file a script imports, which links that file
+                $found = [...$found, $url, ...inlineStylesheets($url)];
+            }
+        }
+    }
+
+    return $found;
+}
+
+/** @return list<string> the stylesheets an inline (data:) module links, as AssetMapper writes them; none for another address */
+function inlineStylesheets(string $address): array
+{
+    if (!str_starts_with(strtolower($address), 'data:')) {
+        return [];
+    }
+    [$header, $payload] = explode(',', $address, 2) + [1 => ''];
+    $code = str_contains(strtolower($header), ';base64') ? (string) base64_decode($payload, true) : rawurldecode($payload);
+    preg_match_all('/\bhref\s*:\s*(["\'`])(.*?)\1/s', $code, $matches);
+
+    return array_values(array_unique($matches[2]));
+}
+
+/**
+ * The file an address of the page at $page (its path in the export) serves, or a problem. Addresses on another site,
+ * in-page anchors and other schemes are not the export's.
+ *
+ * @return array{0: ?string, 1: ?string} [file in the export, or null; problem, or null]
+ */
+function target(string $address, string $page, string $base): array
+{
+    $address = trim($address);
+    if ('' === $address || str_starts_with($address, '#') || preg_match('#^(?:[a-z][a-z0-9+.-]*:|//)#i', $address)) {
+        return [null, null];
+    }
+    $path = (string) preg_replace('/[?#].*$/s', '', $address);
+    if (!str_starts_with($path, '/')) {
+        $path = '/'.ltrim(dirname('/'.$page), '/').'/'.$path;
+        $path = $base.preg_replace('#/+#', '/', $path);
+    }
+    if ($path !== $base && !str_starts_with($path, $base.'/')) {
+        return [null, 'not under the base path '.$base];
+    }
+    $segments = [];
+    foreach (explode('/', substr($path, strlen($base))) as $segment) {
+        if ('..' === $segment) {
+            array_pop($segments);
+        } elseif ('' !== $segment && '.' !== $segment) {
+            $segments[] = rawurldecode($segment);
+        }
+    }
+    $file = implode('/', $segments);
+    if ('' === $file || str_ends_with($path, '/')) {
+        $file = ('' === $file ? '' : $file.'/').'index.html';
+    }
+
+    return [$file, null];
+}
+
+/** @return list<string> every page of the export, by its file in it, sorted */
+function pages(string $dir): array
+{
+    $iterator = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($dir, FilesystemIterator::SKIP_DOTS));
+    $pages = [];
+    foreach ($iterator as $file) {
+        if (str_ends_with((string) $file, '.html')) {
+            $pages[] = substr((string) $file, strlen($dir) + 1);
+        }
+    }
+    sort($pages);
+
+    return $pages;
+}
+
+/** @return list<array{kind: string, path: string, detail: string}> */
+function linkProblems(string $dir, string $base): array
+{
+    $problems = [];
+    foreach (pages($dir) as $page) {
+        foreach (array_unique(addresses((string) file_get_contents($dir.'/'.$page))) as $address) {
+            [$file, $why] = target($address, $page, $base);
+            if (null !== $why) {
+                $problems[] = problem('outside', $page, $address.': '.$why);
+            } elseif (null !== $file && !is_file($dir.'/'.$file) && !is_file($dir.'/'.$file.'/index.html')) {
+                $problems[] = problem('broken', $page, $address.': no '.$file.' in the export');
+            }
+        }
+    }
+
+    return $problems;
+}
+
+/** @return list<array{kind: string, path: string, detail: string}> each way a page's forms can submit */
+function formProblems(string $dir): array
+{
+    $problems = [];
+    foreach (pages($dir) as $page) {
+        $document = \Dom\HTMLDocument::createFromString((string) file_get_contents($dir.'/'.$page), LIBXML_NOERROR);
+        foreach ($document->querySelectorAll('form') as $i => $form) {
+            $method = $form->getAttribute('method');
+            if (null === $method || 'dialog' !== strtolower($method)) {
+                $problems[] = problem('form', $page, \sprintf('form %d %s, so it submits', $i + 1, null === $method ? 'has no method' : 'has the method '.$method));
+            }
+        }
+        foreach ($document->querySelectorAll('[formmethod], [formaction]') as $element) {
+            $problems[] = problem('form', $page, \sprintf('a %s has %s, which submits its form', strtolower($element->tagName), $element->hasAttribute('formmethod') ? 'formmethod' : 'formaction'));
+        }
+        foreach ($document->querySelectorAll('input') as $input) {
+            $controllers = preg_split('/\s+/', trim((string) $input->getAttribute('data-controller'))) ?: [];
+            if (in_array('csrf-protection', $controllers, true) || '_csrf_token' === $input->getAttribute('name')) {
+                $problems[] = problem('form', $page, 'a CSRF field is left, whose controller sets a cookie on submit: '.$input->getAttribute('name'));
+            }
+        }
+    }
+
+    return $problems;
+}
+
+function report(array $problems): int
+{
+    foreach ($problems as $p) {
+        echo \sprintf("  %s  %s: %s\n", $p['kind'], $p['path'], $p['detail']);
+    }
+    echo [] === $problems ? "export check: passed\n" : \sprintf("export check: failed (%d problems)\n", count($problems));
+
+    return [] === $problems ? 0 : 1;
+}
+
+/**
+ * This script again with $arguments, under a bound and with CHECK_SELF_TEST_NESTED set, so that a self-test it starts
+ * skips the cases that start it again: its exit status (-1 when it did not end within $limit seconds) and the first
+ * line of its standard error, which gives the reason for a refusal.
+ *
+ * @return array{int, string}
+ */
+function runSelf(array $arguments, int $limit): array
+{
+    $errors = tmpfile();
+    $process = proc_open([PHP_BINARY, __FILE__, ...$arguments], [0 => ['file', '/dev/null', 'r'], 1 => ['file', '/dev/null', 'w'], 2 => $errors], $pipes, null, ['CHECK_SELF_TEST_NESTED' => '1'] + getenv());
+    $status = -1;
+    for ($deadline = microtime(true) + $limit; microtime(true) < $deadline; usleep(20_000)) {
+        $state = proc_get_status($process);
+        if (!$state['running']) {
+            $status = (int) $state['exitcode'];
+            break;
+        }
+    }
+    if (-1 === $status) {
+        proc_terminate($process, 9);
+    }
+    proc_close($process);
+    rewind($errors);
+    $first = strtok((string) stream_get_contents($errors), "\n");
+    fclose($errors);
+
+    return [$status, false === $first ? '' : $first];
+}
+
+/** The checks on fixture exports, offline. */
+function selfTest(): int
+{
+    $failures = [];
+    $cases = 0;
+    $tmp = sys_get_temp_dir().'/app-export-check-self-'.bin2hex(random_bytes(6));
+    $base = '/uxor-demo-app';
+    $page = static fn (string $body): string => '<!DOCTYPE html><html><head><link rel="stylesheet" href="/uxor-demo-app/assets/styles/app-1.css">'
+        .'<script type="importmap">{"imports":{"app":"/uxor-demo-app/assets/app-1.js"}}</script></head><body>'.$body.'</body></html>';
+    $build = static function (string $name, array $drop = [], array $extra = []) use ($tmp, $page): string {
+        $dir = $tmp.'/'.$name;
+        $files = ['assets/manifest.json' => '{}', 'assets/styles/app-1.css' => 'a{}', 'assets/app-1.js' => ''];
+        foreach (PAGES as $file) {
+            $files[$file] = $page('<a href="/uxor-demo-app/login/">Sign in</a> <a href="./">Here</a> <a href="https://xormania.github.io/uxor/">Gallery</a>');
+        }
+        foreach ([...$extra] as $file => $content) {
+            $files[$file] = $content;
+        }
+        foreach ($drop as $file) {
+            unset($files[$file]);
+        }
+        foreach ($files as $file => $content) {
+            @mkdir(dirname($dir.'/'.$file), 0777, true);
+            file_put_contents($dir.'/'.$file, $content);
+        }
+
+        return $dir;
+    };
+    $expect = static function (string $case, array $problems, array $kinds) use (&$failures, &$cases): void {
+        ++$cases;
+        $actual = array_map(static fn (array $p): string => $p['kind'].' '.$p['path'], $problems);
+        if ($actual !== $kinds) {
+            $failures[] = \sprintf("%s\n    expected %s\n    actual   %s", $case, json_encode($kinds), json_encode($actual));
+        }
+    };
+    $same = static function (string $case, mixed $actual, mixed $expected) use (&$failures, &$cases): void {
+        ++$cases;
+        if ($actual !== $expected) {
+            $failures[] = \sprintf("%s\n    expected %s\n    actual   %s", $case, json_encode($expected), json_encode($actual));
+        }
+    };
+    try {
+        $good = $build('good');
+        $expect('a complete export', [...fileProblems($good), ...linkProblems($good, $base)], []);
+        // the script as it is called. Each case names the reason it expects, so that one refusal cannot stand in for another:
+        // every refusal exits 2. A self-test the script starts skips these cases, so that none starts it again.
+        if (false === getenv('CHECK_SELF_TEST_NESTED')) {
+            $why = static fn (string $reason): array => [2, 'check-export: '.$reason];
+            $value = '--base-path needs a value, such as /uxor-demo-app, or / for a site at the root';
+            foreach ([
+                'the base path after the directory' => [[$good, '--base-path='.$base], [0, '']],
+                'the base path before the directory' => [['--base-path='.$base, $good], [0, '']],
+                'the base path as two arguments' => [['--base-path', $base, $good], [0, '']],
+                'an unknown argument, refused' => [[$good, '--base-pth='.$base], $why('unknown argument --base-pth='.$base)],
+                'a second directory, refused' => [[$good, $good, '--base-path='.$base], $why('one exported directory, not 2')],
+                'no directory, refused' => [['--base-path='.$base], $why('no exported directory')],
+                'a directory that does not exist, refused' => [['--base-path='.$base, $tmp.'/none'], $why('no directory '.$tmp.'/none')],
+                'no base path, refused' => [[$good], $why('--base-path is required: the path the site is served under, such as /uxor-demo-app, or / for a site at the root')],
+                'an empty base path, refused' => [['--base-path=', $good], $why($value)],
+                '--base-path without its value, refused' => [[$good, '--base-path'], $why($value)],
+                '--base-path given twice, refused' => [['--base-path=/other', '--base-path='.$base, $good], $why('--base-path is given twice')],
+                'a base path that is not a URL path, refused' => [['--base-path=uxor-demo-app', $good], $why('the base path uxor-demo-app is not a URL path such as /uxor-demo-app')],
+                '--self-test with a directory, refused' => [[$good, '--self-test'], $why('--self-test takes no directory and no base path')],
+                '--self-test given twice, refused' => [['--self-test', '--self-test'], $why('--self-test is given twice')],
+            ] as $case => [$arguments, $expected]) {
+                $same($case, runSelf($arguments, 30), $expected);
+            }
+        }
+        $expect('no index page', fileProblems($build('no-index', ['index.html'])), ['missing index.html']);
+        $expect('no not-found page', fileProblems($build('no-not-found', ['not-found/index.html'])), ['missing not-found/index.html']);
+        $expect('no assets manifest', fileProblems($build('no-manifest', ['assets/manifest.json'])), ['missing assets/manifest.json']);
+        $broken = $build('broken', [], ['blank/index.html' => $page('<a href="/uxor-demo-app/settings/security/">x</a>')]);
+        $expect('a link to a page the export lacks', linkProblems($broken, $base), ['broken blank/index.html']);
+        $outside = $build('outside', [], ['signup/index.html' => $page('<a href="/login/">x</a>')]);
+        $expect('a link outside the base path', linkProblems($outside, $base), ['outside signup/index.html']);
+        // an inline module, as the production dashboard's import map writes it: a backtick precedes the address it links
+        $inline = static fn (string $module): string => '<!DOCTYPE html><html><head><link rel="stylesheet" href="/uxor-demo-app/assets/styles/app-1.css">'
+            .'<script type="importmap">'.json_encode(['imports' => ['app' => '/uxor-demo-app/assets/app-1.js', '/uxor-demo-app/assets/styles/app.css' => 'data:application/javascript,', 'flowbite/dist/flowbite.min.css' => $module]], JSON_UNESCAPED_SLASHES).'</script></head><body></body></html>';
+        $flowbite = ['assets/vendor/flowbite/dist/flowbite.min-iwOjxH8.css' => 'a{}'];
+        $expect('a stylesheet an inline module links, outside the base path', linkProblems($build('inline-outside', [], ['blank/index.html' => $inline('data:application/javascript,document.head.appendChild(Object.assign(document.createElement(`link`),{rel:`stylesheet`,href:`/assets/vendor/flowbite/dist/flowbite.min-iwOjxH8.css`}))'), ...$flowbite]), $base), ['outside blank/index.html']);
+        $expect('a stylesheet an inline module links, under the base path', linkProblems($build('inline-under', [], ['blank/index.html' => $inline('data:application/javascript,document.head.appendChild(Object.assign(document.createElement(`link`),{rel:`stylesheet`,href:`/uxor-demo-app/assets/vendor/flowbite/dist/flowbite.min-iwOjxH8.css`}))'), ...$flowbite]), $base), []);
+        $expect('a stylesheet an inline module links, missing from the export', linkProblems($build('inline-missing', [], ['blank/index.html' => $inline('data:application/javascript,document.head.appendChild(Object.assign(document.createElement(`link`),{rel:`stylesheet`,href:`/uxor-demo-app/assets/vendor/flowbite/dist/flowbite.min-absent.css`}))'), ...$flowbite]), $base), ['broken blank/index.html']);
+        $asset = $build('asset', ['assets/styles/app-1.css']);
+        $expect('a stylesheet the export lacks', linkProblems($asset, $base), array_map(static fn (string $p): string => 'broken '.$p, (static function () { $p = PAGES; sort($p); return $p; })()));
+        $import = $build('import', ['assets/app-1.js']);
+        $same('an importmap entry the export lacks', count(linkProblems($import, $base)), 9);
+        $same('a relative link up from a nested page', target('../profile/', 'settings/billing/index.html', $base), ['settings/profile/index.html', null]);
+        $same('the base path itself', target('/uxor-demo-app', 'login/index.html', $base), ['index.html', null]);
+        $same('another site', target('https://xormania.github.io/uxor/', 'index.html', $base), [null, null]);
+        $same('an anchor and a query', target('/uxor-demo-app/login/?x=1#form', 'index.html', $base), ['login/index.html', null]);
+    } finally {
+        if (is_dir($tmp)) {
+            foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($tmp, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::CHILD_FIRST) as $item) {
+                $item->isDir() && !$item->isLink() ? rmdir((string) $item) : unlink((string) $item);
+            }
+            rmdir($tmp);
+        }
+    }
+    foreach ($failures as $failure) {
+        echo 'FAIL self-test: ', $failure, "\n";
+    }
+    echo [] === $failures ? \sprintf("PASS self-test: %d cases\n", $cases) : \sprintf("self-test: %d of %d cases failed\n", count($failures), $cases);
+
+    return [] === $failures ? 0 : 1;
+}
+
+/**
+ * The arguments, read by hand: getopt() stops at the first argument that is not an option, so an option after the
+ * directory would be dropped without a word.
+ *
+ * @return array{?string, ?string, bool, ?string} [directory, base path (null when not given), self-test, what is wrong]
+ */
+function arguments(array $given): array
+{
+    [$dirs, $base, $selfTest] = [[], null, false];
+    for ($i = 0; $i < count($given); ++$i) {
+        $argument = $given[$i];
+        if ('--self-test' === $argument) {
+            if ($selfTest) {
+                return [null, '', false, '--self-test is given twice'];
+            }
+            $selfTest = true;
+        } elseif (null !== $base && ('--base-path' === $argument || str_starts_with($argument, '--base-path='))) {
+            return [null, '', false, '--base-path is given twice'];
+        } elseif ('--base-path' === $argument) {
+            if (!isset($given[$i + 1]) || '' === $given[$i + 1]) {
+                return [null, '', false, '--base-path needs a value, such as /uxor-demo-app, or / for a site at the root'];
+            }
+            $base = $given[++$i];
+        } elseif (str_starts_with($argument, '--base-path=')) {
+            $base = substr($argument, strlen('--base-path='));
+            if ('' === $base) {
+                return [null, '', false, '--base-path needs a value, such as /uxor-demo-app, or / for a site at the root'];
+            }
+        } elseif (str_starts_with($argument, '-')) {
+            return [null, '', false, 'unknown argument '.$argument];
+        } else {
+            $dirs[] = $argument;
+        }
+    }
+    if (count($dirs) > 1) {
+        return [null, '', false, 'one exported directory, not '.count($dirs)];
+    }
+
+    if (!$selfTest && null === $base) {
+        return [null, '', false, '--base-path is required: the path the site is served under, such as /uxor-demo-app, or / for a site at the root'];
+    }
+
+    return [$dirs[0] ?? null, null === $base ? null : rtrim($base, '/'), $selfTest, null];
+}
+
+[$dir, $base, $selfTest, $wrong] = arguments(array_slice($argv, 1));
+if ($selfTest && null === $wrong && null === $dir && null === $base) {
+    exit(selfTest());
+}
+if ($selfTest && null === $wrong) {
+    $wrong = '--self-test takes no directory and no base path';
+}
+$base = (string) $base;
+if (null === $wrong && (null === $dir || !is_dir($dir))) {
+    $wrong = null === $dir ? 'no exported directory' : 'no directory '.$dir;
+}
+if (null === $wrong && '' !== $base && !preg_match('#^(/[A-Za-z0-9._-]+)+$#', $base)) {
+    $wrong = 'the base path '.$base.' is not a URL path such as /uxor-demo-app';
+}
+if (null !== $wrong) {
+    fwrite(STDERR, 'check-export: '.$wrong."\nUsage: php bin/check-export --base-path=/uxor-demo-app <exported directory>\n");
+    exit(2);
+}
+$dir = rtrim((string) realpath($dir), '/');
+exit(report([...fileProblems($dir), ...linkProblems($dir, $base), ...formProblems($dir)]));

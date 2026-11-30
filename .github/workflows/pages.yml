@@ -1,0 +1,113 @@
+# The static tour on GitHub Pages. The build job exports the nine pages and their
+# compiled assets in the app's own runtime image, under the repository's base path, and checks the export's files and
+# links before uploading it. The deploy job, the only one holding the Pages permissions, runs the pinned deploy action
+# and nothing else; a third job checks that each of the nine deployed pages answers with the static copy's notice, and
+# that each stylesheet the index names answers as CSS.
+name: Pages
+
+on:
+    push:
+        branches: [master]
+    workflow_dispatch:
+
+permissions:
+    contents: read
+
+# One deployment at a time; a newer run waits instead of cancelling one that is deploying
+concurrency:
+    group: pages
+    cancel-in-progress: false
+
+jobs:
+    build:
+        name: Build the static tour
+        runs-on: ubuntu-24.04
+        timeout-minutes: 20
+        steps:
+            - name: Check out the app
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+
+            - name: Build the runtime image
+              run: docker compose build php
+
+            # In the runtime, as every file an install generates is generated there. The development environment with
+            # debug off, as the source's static build ran: the guard that keeps the app out of production stays as it is.
+            - name: Export the static tour
+              env:
+                  BASE_PATH: /${{ github.event.repository.name }}
+              run: |
+                  mkdir -p "$RUNNER_TEMP/tour"
+                  docker compose run --rm --no-deps -e APP_DEBUG=0 -e BASE_PATH -v "$RUNNER_TEMP/tour:/tour" \
+                      --entrypoint sh php -euc '
+                          composer install --no-interaction --no-progress
+                          php bin/console tailwind:build --minify
+                          php bin/console asset-map:compile
+                          php bin/console app:export-static /tour/site --base-path="$BASE_PATH"
+                          php bin/check-export --base-path="$BASE_PATH" /tour/site
+                      '
+
+            - name: Upload the static tour
+              uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+              with:
+                  path: ${{ runner.temp }}/tour/site
+
+    # Holds the Pages permissions and runs nothing from the repository: the pinned deploy action only
+    deploy:
+        name: Deploy the static tour
+        needs: build
+        if: github.ref == 'refs/heads/master'
+        runs-on: ubuntu-24.04
+        timeout-minutes: 10
+        permissions:
+            pages: write
+            id-token: write
+        environment:
+            name: github-pages
+            url: ${{ steps.deployment.outputs.page_url }}
+        outputs:
+            page_url: ${{ steps.deployment.outputs.page_url }}
+        steps:
+            - name: Deploy to GitHub Pages
+              id: deployment
+              uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+
+    # Each of the nine deployed pages must answer 200 with the static copy's notice, and each stylesheet the index names
+    # 200 as CSS. Pages may take a moment to serve a new deployment, so the check is asked again for about two minutes
+    # before the job fails.
+    check:
+        name: Check the deployed tour
+        needs: deploy
+        runs-on: ubuntu-24.04
+        timeout-minutes: 10
+        permissions:
+            contents: read
+        steps:
+            - name: Check out the post-deploy check
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+                  sparse-checkout: bin/check-deployed
+                  sparse-checkout-cone-mode: false
+
+            # The app's PHP line (composer.json requires 8.4 or later), not the runner's own
+            - name: Set up PHP
+              uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+              with:
+                  php-version: '8.4'
+                  coverage: none
+
+            - name: Check the deployed tour
+              env:
+                  PAGE_URL: ${{ needs.deploy.outputs.page_url }}
+              run: |
+                  for attempt in 1 2 3 4 5 6 7 8; do
+                      if php bin/check-deployed "$PAGE_URL"; then
+                          exit 0
+                      fi
+                      echo "Attempt $attempt failed"
+                      [ "$attempt" -lt 8 ] && sleep 15
+                  done
+                  echo "::error::The deployed tour at $PAGE_URL fails the deployed-tour check: see the problems above"
+                  exit 1

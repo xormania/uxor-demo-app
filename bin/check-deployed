@@ -1,0 +1,292 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+/*
+ * The check after a deployment of the static tour. Each of its nine pages must answer 200 and carry the static copy's
+ * notice, and each stylesheet the index names must answer 200 as CSS. The index is the dashboard, on the app layout,
+ * where the notice sits beside the sidebar; on the auth layout's pages, such as the sign-in page, it opens the page.
+ *
+ *     php bin/check-deployed https://xormania.github.io/uxor-demo-app/
+ *     php bin/check-deployed --self-test        # against fake sites served on this machine's loopback
+ *
+ * Exit: 0 every page answers with the notice, and the stylesheet answers; 1 one does not (no answer counts as a
+ * failure); 2 bad usage (an
+ * argument it does not know, --self-test given twice or with an address, or not exactly one site address).
+ */
+
+const NOTICE = 'A static copy of the demo application';
+/** Each page of the static tour, as the site serves it: the index, then the eight inner pages. */
+const PAGES = ['', 'login/', 'signup/', 'forgot-password/', 'settings/profile/', 'settings/notifications/', 'settings/billing/', 'blank/', 'not-found/'];
+
+/** @return array{int, string, string} status, body and media type of a GET without redirects; status 0: no answer */
+function fetch(string $url): array
+{
+    $context = stream_context_create(['http' => ['method' => 'GET', 'ignore_errors' => true, 'timeout' => 30, 'follow_location' => 0, 'header' => "Cache-Control: no-cache\r\n"]]);
+    $body = @file_get_contents($url, false, $context);
+    $headers = $http_response_header ?? [];
+    $status = preg_match('#^HTTP/\S+\s+(\d{3})#', (string) ($headers[0] ?? ''), $match) ? (int) $match[1] : 0;
+
+    $type = '';
+    foreach ($headers as $header) {
+        if (preg_match('/^content-type:\s*([^;\s]+)/i', (string) $header, $match)) {
+            $type = strtolower($match[1]);
+        }
+    }
+
+    return [$status, false === $body ? '' : $body, $type];
+}
+
+/** @return list<string> the href of each stylesheet link in a page */
+function stylesheets(string $html): array
+{
+    $hrefs = [];
+    preg_match_all('/<link\b[^>]*>/i', $html, $links);
+    foreach ($links[0] as $link) {
+        if (preg_match('/\brel\s*=\s*["\']?[^"\'>]*\bstylesheet\b/i', $link) && preg_match('/\bhref\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s>]+))/i', $link, $href)) {
+            $hrefs[] = html_entity_decode($href[1].($href[2] ?? '').($href[3] ?? ''), ENT_QUOTES | ENT_HTML5);
+        }
+    }
+
+    return $hrefs;
+}
+
+/** An address a page names, made absolute against the page's own */
+function resolve(string $page, string $href): string
+{
+    if (preg_match('#^[a-z][a-z0-9+.-]*:#i', $href)) {
+        return $href;
+    }
+    if (str_starts_with($href, '//')) {
+        return (string) parse_url($page, PHP_URL_SCHEME).':'.$href;
+    }
+    if (str_starts_with($href, '/')) {
+        return (string) preg_replace('#^([a-z][a-z0-9+.-]*://[^/]+).*$#is', '$1', $page).$href;
+    }
+
+    return (string) preg_replace('#[^/]*$#', '', $page).$href;
+}
+
+/** @return list<array{kind: string, path: string, detail: string}> */
+function siteProblems(string $site): array
+{
+    $problems = [];
+    $index = null;
+    foreach (PAGES as $path) {
+        [$status, $body] = fetch($site.$path);
+        $url = $site.$path;
+        $what = '' === $path ? 'the index' : 'the page '.$path;
+        if (200 !== $status) {
+            $problems[] = ['kind' => 'status', 'path' => $url, 'detail' => \sprintf('%s: expected 200, %s', $what, 0 === $status ? 'nothing answered' : 'answered '.$status)];
+            continue;
+        }
+        if (!str_contains($body, NOTICE)) {
+            $problems[] = ['kind' => 'notice', 'path' => $url, 'detail' => \sprintf('%s answered 200 without the notice "%s"', $what, NOTICE)];
+        }
+        if ('' === $path) {
+            $index = $body;
+        }
+    }
+    if (null !== $index) {
+        $hrefs = stylesheets($index);
+        if ([] === $hrefs) {
+            $problems[] = ['kind' => 'stylesheet', 'path' => $site, 'detail' => 'the index names no stylesheet'];
+        }
+        foreach ($hrefs as $href) {
+            $url = resolve($site, $href);
+            [$status, , $type] = fetch($url);
+            if (200 !== $status || 'text/css' !== $type) {
+                $problems[] = ['kind' => 'stylesheet', 'path' => $url, 'detail' => \sprintf('the index names it: expected 200 as text/css, %s', 0 === $status ? 'nothing answered' : 'answered '.$status.('' === $type ? '' : ' as '.$type))];
+            }
+        }
+    }
+
+    return $problems;
+}
+
+function report(array $problems): int
+{
+    foreach ($problems as $p) {
+        echo \sprintf("  %s  %s: %s\n", $p['kind'], $p['path'], $p['detail']);
+    }
+    echo [] === $problems ? "deployed site check: passed\n" : \sprintf("deployed site check: failed (%d problems)\n", count($problems));
+
+    return [] === $problems ? 0 : 1;
+}
+
+/**
+ * This script again with $arguments, under a bound and with CHECK_SELF_TEST_NESTED set, so that a self-test it starts
+ * skips the cases that start it again: its exit status (-1 when it did not end within $limit seconds) and the first
+ * line of its standard error, which gives the reason for a refusal.
+ *
+ * @return array{int, string}
+ */
+function runSelf(array $arguments, int $limit): array
+{
+    $errors = tmpfile();
+    $process = proc_open([PHP_BINARY, __FILE__, ...$arguments], [0 => ['file', '/dev/null', 'r'], 1 => ['file', '/dev/null', 'w'], 2 => $errors], $pipes, null, ['CHECK_SELF_TEST_NESTED' => '1'] + getenv());
+    $status = -1;
+    for ($deadline = microtime(true) + $limit; microtime(true) < $deadline; usleep(20_000)) {
+        $state = proc_get_status($process);
+        if (!$state['running']) {
+            $status = (int) $state['exitcode'];
+            break;
+        }
+    }
+    if (-1 === $status) {
+        proc_terminate($process, 9);
+    }
+    proc_close($process);
+    rewind($errors);
+    $first = strtok((string) stream_get_contents($errors), "\n");
+    fclose($errors);
+
+    return [$status, false === $first ? '' : $first];
+}
+
+/** Three fake sites on loopback, each a directory served by PHP's built-in server: good, no index, no notice. */
+function selfTest(): int
+{
+    $failures = [];
+    $cases = 0;
+    $tmp = sys_get_temp_dir().'/app-deployed-self-'.bin2hex(random_bytes(6));
+    $page = static fn (string $body): string => "<!DOCTYPE html><html><head><title>x — xor</title></head><body>$body</body></html>";
+    $notice = '<div>'.NOTICE.': its forms do not submit. <a href="https://xormania.github.io/uxor/">Back to the gallery</a></div>';
+    // the nine pages, the index linking its stylesheet; each other site differs from it in one way
+    $styled = static fn (string $body, string $href = '/assets/styles/app-1.css'): string => '<!DOCTYPE html><html><head><title>x — xor</title><link rel="stylesheet" href="'.$href.'"></head><body>'.$body.'</body></html>';
+    $inner = ['login', 'signup', 'forgot-password', 'settings/profile', 'settings/notifications', 'settings/billing', 'blank', 'not-found'];
+    $tour = static function (string $notice, array $drop = [], array $replace = []) use ($page, $styled, $inner): array {
+        $files = ['index.html' => $styled($notice.'<main id="main">Dashboard</main>'), 'assets/styles/app-1.css' => 'a{}', 'assets/styles/app-1.txt' => 'a{}'];
+        foreach ($inner as $path) {
+            $files[$path.'/index.html'] = $page($notice.$path);
+        }
+
+        return array_diff_key(array_replace($files, $replace), array_flip($drop));
+    };
+    $sites = [
+        'good' => $tour($notice),
+        'no-index' => $tour($notice, ['index.html']),
+        'no-notice' => $tour(''),
+        'missing-page' => $tour($notice, ['settings/billing/index.html']),
+        'missing-stylesheet' => $tour($notice, ['assets/styles/app-1.css']),
+        'stylesheet-not-css' => $tour($notice, [], ['index.html' => $styled($notice.'<main id="main">Dashboard</main>', '/assets/styles/app-1.txt')]),
+        'no-stylesheet' => $tour($notice, [], ['index.html' => $page($notice.'<main id="main">Dashboard</main>')]),
+        // its router answers the stylesheet 404 as text/css, so that the status is judged apart from the type
+        'stylesheet-404' => $tour($notice, [], ['router.php' => '<?php if (str_ends_with($_SERVER["REQUEST_URI"], "/app-1.css")) { http_response_code(404); header("Content-Type: text/css"); echo "a{}"; return true; } return false;']),
+    ];
+    $expected = [
+        'good' => [],
+        'no-index' => ['status /'],
+        'no-notice' => array_map(static fn (string $path): string => 'notice /'.$path, ['', ...array_map(static fn (string $p): string => $p.'/', $inner)]),
+        'missing-page' => ['status /settings/billing/'],
+        'missing-stylesheet' => ['stylesheet /assets/styles/app-1.css'],
+        'stylesheet-not-css' => ['stylesheet /assets/styles/app-1.txt'],
+        'no-stylesheet' => ['stylesheet /'],
+        'stylesheet-404' => ['stylesheet /assets/styles/app-1.css'],
+    ];
+    $servers = [];
+    try {
+        foreach ($sites as $name => $files) {
+            foreach ($files as $file => $content) {
+                @mkdir(dirname($tmp.'/'.$name.'/'.$file), 0777, true);
+                file_put_contents($tmp.'/'.$name.'/'.$file, $content);
+            }
+            $probe = stream_socket_server('tcp://127.0.0.1:0');
+            $port = (int) substr(strrchr((string) stream_socket_get_name($probe, false), ':'), 1);
+            fclose($probe);
+            $router = is_file($tmp.'/'.$name.'/router.php') ? [$tmp.'/'.$name.'/router.php'] : [];
+            $servers[$name] = [proc_open([PHP_BINARY, '-S', '127.0.0.1:'.$port, '-t', $tmp.'/'.$name, ...$router], [0 => ['pipe', 'r'], 1 => ['file', '/dev/null', 'a'], 2 => ['file', '/dev/null', 'a']], $pipes), $port];
+        }
+        foreach ($servers as $name => [, $port]) {
+            for ($i = 0; $i < 100 && false === ($socket = @fsockopen('127.0.0.1', $port, $errno, $errstr, 0.2)); ++$i) {
+                usleep(100_000);
+            }
+            if (is_resource($socket ?? null)) {
+                fclose($socket);
+            }
+            ++$cases;
+            $site = 'http://127.0.0.1:'.$port.'/';
+            $actual = array_map(static fn (array $p): string => $p['kind'].' '.substr($p['path'], strlen($site) - 1), siteProblems($site));
+            if ($actual !== $expected[$name]) {
+                $failures[] = \sprintf("the %s site\n    expected %s\n    actual   %s", $name, json_encode($expected[$name]), json_encode($actual));
+            }
+        }
+        ++$cases;
+        [$status] = fetch('http://127.0.0.1:9/');
+        if (0 !== $status) {
+            $failures[] = 'a site that does not answer: expected status 0, got '.$status;
+        }
+        // the script as it is called. Each case names the reason it expects, so that one refusal cannot stand in for another:
+        // every refusal exits 2. A self-test the script starts skips these cases, so that none starts it again.
+        if (false === getenv('CHECK_SELF_TEST_NESTED')) {
+            $why = static fn (string $reason): array => [2, 'check-deployed: '.$reason];
+            foreach ([
+                'an address that does not answer, checked' => [['http://127.0.0.1:9/'], [1, '']],
+                'an unknown argument before the address, refused' => [['--bogus', 'http://127.0.0.1:9/'], $why('unknown argument --bogus')],
+                'an unknown argument after the address, refused' => [['http://127.0.0.1:9/', '--bogus'], $why('unknown argument --bogus')],
+                'two addresses, refused' => [['http://127.0.0.1:9/', 'http://127.0.0.1:9/'], $why('one site address, not 2')],
+                'no address, refused' => [[], $why('one site address, not 0')],
+                'not a site address, refused' => [['ftp://127.0.0.1:9/'], $why('not a site address: ftp://127.0.0.1:9/')],
+                '--self-test after an address, refused' => [['http://127.0.0.1:9/', '--self-test'], $why('--self-test takes no address')],
+                '--self-test given twice, refused' => [['--self-test', '--self-test'], $why('--self-test is given twice')],
+            ] as $case => [$arguments, $expected]) {
+                ++$cases;
+                if ($expected !== $actual = runSelf($arguments, 60)) {
+                    $failures[] = \sprintf("%s\n    expected %s\n    actual   %s", $case, json_encode($expected), json_encode($actual));
+                }
+            }
+        }
+    } finally {
+        foreach ($servers as [$server]) {
+            proc_terminate($server);
+            proc_close($server);
+        }
+        if (is_dir($tmp)) {
+            foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($tmp, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::CHILD_FIRST) as $item) {
+                $item->isDir() ? rmdir((string) $item) : unlink((string) $item);
+            }
+            rmdir($tmp);
+        }
+    }
+    foreach ($failures as $failure) {
+        echo 'FAIL self-test: ', $failure, "\n";
+    }
+    echo [] === $failures ? \sprintf("PASS self-test: %d cases\n", $cases) : \sprintf("self-test: %d of %d cases failed\n", count($failures), $cases);
+
+    return [] === $failures ? 0 : 1;
+}
+
+// The arguments, read by hand: getopt() stops at the first argument that is not an option, so an option after the
+// address would be dropped without a word.
+[$sites, $selfTest, $wrong] = [[], false, null];
+foreach (array_slice($argv, 1) as $argument) {
+    if ('--self-test' === $argument) {
+        if ($selfTest) {
+            $wrong ??= '--self-test is given twice';
+        }
+        $selfTest = true;
+    } elseif (str_starts_with($argument, '-')) {
+        $wrong ??= 'unknown argument '.$argument;
+    } else {
+        $sites[] = $argument;
+    }
+}
+if (null === $wrong && $selfTest && [] === $sites) {
+    exit(selfTest());
+}
+if (null === $wrong && $selfTest) {
+    $wrong = '--self-test takes no address';
+}
+if (null === $wrong && 1 !== count($sites)) {
+    $wrong = \sprintf('one site address, not %d', count($sites));
+}
+$site = $sites[0] ?? '';
+if (null === $wrong && !preg_match('#^https?://[^/\s]+(/[^\s]*)?$#', $site)) {
+    $wrong = 'not a site address: '.$site;
+}
+if (null !== $wrong) {
+    fwrite(STDERR, 'check-deployed: '.$wrong."\nUsage: php bin/check-deployed <site address, e.g. https://xormania.github.io/uxor-demo-app/>\n");
+    exit(2);
+}
+exit(report(siteProblems(rtrim($site, '/').'/')));
