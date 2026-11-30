@@ -244,7 +244,7 @@ never writes a screenshot. Screenshots are taken with reduced motion. That is al
 still mascot (`mascot-still.png`) instead of the moving one, as it does for any visitor who asks for less motion.
 
 CI (`.github/workflows/ci.yml`) runs on every push and pull request, and when started by hand, in four jobs:
-- *Install check*: `bin/check-install`, with the package's Mago checks;
+- *Install check*: `bin/check-install`, after its own self-test, with the package's Mago checks;
 - *Production boot check*: `bin/check-no-dev`, after its own self-test;
 - *PHPUnit*, in the started app;
 - *Browser tests (Chromium)*: `bin/browser-tests`, after its own self-test, against the app on plain HTTP at 8080, with
