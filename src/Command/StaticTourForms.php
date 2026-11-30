@@ -64,12 +64,12 @@ final class StaticTourForms
         // After "<form": a method replaced where it stands, or one added
         $method = $attributes['method'] ?? null;
         if (null === $method) {
-            return substr_replace($match[0], ' method="dialog"', offset: 5, length: 0);
+            return substr_replace($match[0], replace: ' method="dialog"', offset: 5, length: 0);
         }
 
         return substr_replace(
             $match[0],
-            'method="dialog"',
+            replace: 'method="dialog"',
             offset: 5 + $method['offset'],
             length: \strlen($method['markup']),
         );
@@ -83,6 +83,7 @@ final class StaticTourForms
      */
     private static function attributes(string $markup): array
     {
+        $matches = [];
         preg_match_all(self::ATTRIBUTE, $markup, $matches, \PREG_SET_ORDER | \PREG_OFFSET_CAPTURE);
 
         $attributes = [];

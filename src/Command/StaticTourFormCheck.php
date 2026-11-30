@@ -17,7 +17,10 @@ final class StaticTourFormCheck
      */
     public static function isCsrfField(string $controller, ?string $name): bool
     {
-        $controllers = explode(' ', (string) preg_replace('~\s+~', ' ', trim($controller)));
+        $controllers = explode(
+            separator: ' ',
+            string: (string) preg_replace('~\s+~', replacement: ' ', subject: trim($controller)),
+        );
 
         return \in_array('csrf-protection', $controllers, strict: true) || '_csrf_token' === $name;
     }
@@ -27,14 +30,15 @@ final class StaticTourFormCheck
     {
         $app = \Dom\HTMLDocument::createFromString($before, \LIBXML_NOERROR);
         $page = \Dom\HTMLDocument::createFromString($after, \LIBXML_NOERROR);
-        $inputs = \count(self::elements($app, 'input')) - self::csrfFields($app);
+        $inputs = \count(self::elements($app, selector: 'input')) - self::csrfFields($app);
 
         return match (true) {
             null !== ($fault = self::formFault($page)) => $fault,
             0 !== self::csrfFields($page) => 'a CSRF field is left',
             null !== $page->querySelector('[formmethod], [formaction]') => 'an element has formmethod or formaction',
-            \count(self::elements($page, 'form')) !== \count(self::elements($app, 'form')) => 'a form was lost',
-            \count(self::elements($page, 'input')) !== $inputs => 'an input other than a CSRF field was lost',
+            \count(self::elements($page, selector: 'form')) !== \count(self::elements($app, selector: 'form'))
+                => 'a form was lost',
+            \count(self::elements($page, selector: 'input')) !== $inputs => 'an input other than a CSRF field was lost',
             default => null,
         };
     }
@@ -42,7 +46,7 @@ final class StaticTourFormCheck
     /** The first form of the page that is not a dialog form, as its fault; null when every form is one. */
     private static function formFault(\Dom\HTMLDocument $page): ?string
     {
-        foreach (self::elements($page, 'form') as $form) {
+        foreach (self::elements($page, selector: 'form') as $form) {
             $method = $form->getAttribute('method');
             if (null === $method) {
                 return 'a form has no method';
@@ -59,10 +63,12 @@ final class StaticTourFormCheck
     private static function csrfFields(\Dom\HTMLDocument $document): int
     {
         $fields = 0;
-        foreach (self::elements($document, 'input') as $input) {
-            if (self::isCsrfField((string) $input->getAttribute('data-controller'), $input->getAttribute('name'))) {
-                ++$fields;
+        foreach (self::elements($document, selector: 'input') as $input) {
+            if (!self::isCsrfField((string) $input->getAttribute('data-controller'), $input->getAttribute('name'))) {
+                continue;
             }
+
+            ++$fields;
         }
 
         return $fields;
@@ -73,9 +79,11 @@ final class StaticTourFormCheck
     {
         $elements = [];
         foreach ($document->querySelectorAll($selector) as $element) {
-            if ($element instanceof \Dom\Element) {
-                $elements[] = $element;
+            if (!$element instanceof \Dom\Element) {
+                continue;
             }
+
+            $elements[] = $element;
         }
 
         return $elements;
